@@ -383,6 +383,99 @@ router.get('/api/v1/trucks/weekly', apiAuth, (req, res) => {
 router.get('/api/v1/positions', apiAuth, (req, res) => {
   res.json({ ok: true, positions: db.listMotivePositions(req.tenantId) });
 });
+
+// ---------- fuel stops API (X-API-Key) — Best Fuel Stops, Nov 29 2026 ----------
+// Ingest a priced stop feed and read matches back. Multi-source by
+// design: body.network names the price source ('RXO' today; 'PILOT' if
+// priced Pilot data ever exists — Pilot has NO price feed today and no
+// Pilot price may ever be invented; see src/fuelplan.js). A new feed
+// replaces that network's stops only. Stops may carry lat/lon; without
+// them the server geocodes from city/state (city-level placement, the
+// same approximation the web upload has always used).
+router.post('/api/v1/fuel-stops/upsert', apiAuth, express.json({ limit: '10mb' }), (req, res) => {
+  const b = req.body || {};
+  const feedDate = String(b.feed_date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(feedDate)) {
+    return res.status(400).json({ ok: false, error: 'feed_date is required (YYYY-MM-DD)' });
+  }
+  const network = String(b.network || 'RXO').trim().toUpperCase();
+  if (!/^[A-Z0-9 _-]{2,20}$/.test(network)) {
+    return res.status(400).json({ ok: false, error: 'bad network' });
+  }
+  const rows = Array.isArray(b.stops) ? b.stops : [];
+  if (!rows.length) return res.status(400).json({ ok: false, error: 'stops[] is required' });
+  const { geocodeCity } = require('./geocode');
+  const FP = require('./fuelplan');
+  const stops = [];
+  let skipped = 0;
+  for (const r of rows) {
+    const name = String(r.name || '').trim();
+    const city = String(r.city || '').trim();
+    const state = String(r.state || '').trim().toUpperCase();
+    const pump = Number(r.pump_price != null ? r.pump_price : r.pump);
+    const price = Number(r.cust_price != null ? r.cust_price : r.price);
+    if (!name || !state || !Number.isFinite(pump) || !Number.isFinite(price)) { skipped++; continue; }
+    let lat = Number(r.lat), lon = Number(r.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      const ll = geocodeCity(city, state);
+      if (!ll) { skipped++; continue; }
+      lat = ll[0]; lon = ll[1];
+    }
+    const sav = Number(r.savings);
+    stops.push({
+      name, location: String(r.location || '').trim() || null, city: city || null, state,
+      pump, price,
+      savings: Number.isFinite(sav) ? sav : Math.round((pump - price) * 10000) / 10000,
+      lat, lon, brand: r.brand || FP.brandFromName(name),
+    });
+  }
+  if (!stops.length) {
+    return res.status(400).json({ ok: false, error: 'no usable stops in payload', skipped });
+  }
+  const n = db.replaceFuelStops(stops, feedDate, b.source || `${network} price feed (API)`, req.tenantId, network);
+  res.json({ ok: true, network, feed_date: feedDate, inserted: n, skipped });
+});
+
+// Best stops per truck from each truck's latest Motive position.
+// ?truck=<unit> limits to one unit. Trucks with no position (or no
+// stops near) come back with an honest note and an empty stop list.
+router.get('/api/v1/fuel-stops/best', apiAuth, (req, res) => {
+  const FP = require('./fuelplan');
+  const only = req.query.truck ? String(req.query.truck).trim().toUpperCase() : null;
+  const positions = db.listMotivePositions(req.tenantId)
+    .filter(p => !only || String(p.unit).toUpperCase() === only);
+  const trucks = positions.map(p => FP.bestForTruck(db, req.tenantId, p));
+  if (only && !trucks.length) {
+    trucks.push({
+      unit: only, driver_name: null, place: null, recorded_at: null,
+      position: null, stops: [], note: 'No position has been reported for this unit.',
+    });
+  }
+  res.json({ ok: true, feed: db.fuelFeedInfo(req.tenantId), trucks });
+});
+
+// Route fuel plan for one load (?load=<id or external_id>): best stop
+// near the pickup, cheapest corridor stops spaced along the route, best
+// stop near the delivery. plan.available=false carries the reason when
+// the load has no usable lane or no stops price the corridor.
+router.get('/api/v1/fuel-stops/route', apiAuth, (req, res) => {
+  const ref = String(req.query.load || '').trim();
+  if (!ref) return res.status(400).json({ ok: false, error: 'load is required (id or external_id)' });
+  const load = /^\d+$/.test(ref)
+    ? db.getLoad(Number(ref), req.tenantId)
+    : db.findLoadByExternalId(ref, req.tenantId);
+  if (!load) return res.status(404).json({ ok: false, error: 'load not found' });
+  const FP = require('./fuelplan');
+  const plan = FP.routeFuelPlan(db, req.tenantId, load);
+  res.json({
+    ok: true,
+    load: {
+      id: load.id, external_id: load.external_id, origin: load.origin,
+      destination: load.destination, loaded_miles: load.loaded_miles, status: load.status,
+    },
+    plan,
+  });
+});
 // Open phone-tracking trips (what the fleet map draws as driver pins).
 // (Added 2026-11-23 to clear stale pins, e.g. a trip left open after a run.)
 router.get('/api/v1/trips', apiAuth, (req, res) => {
@@ -629,7 +722,12 @@ router.get('/loads/:id', auth.requireRoles('owner', 'editor', 'viewer'), (req, r
   if (!ctx) return res.status(404).send('Not found');
   const fact = FACT.getInvoiceByLoad(ctx.load.id);
   if (fact) fact.scope = FACT.scopeForDriverName(ctx.load.driver_name);
-  res.send(v.loadDetailPage(req.user, ctx.load, ctx.docs, req.query, fact));
+  // Route fuel plan (Nov 29 2026): best stops along this load's lane
+  // from the current price feed. Unavailable plans carry their reason —
+  // the view shows it plainly instead of a fabricated plan.
+  let fuelPlan = null;
+  try { fuelPlan = require('./fuelplan').routeFuelPlan(db, T(), ctx.load); } catch (e) { fuelPlan = null; }
+  res.send(v.loadDetailPage(req.user, ctx.load, ctx.docs, req.query, fact, fuelPlan));
 });
 
 router.post('/loads/:id/documents', auth.canEdit, (req, res) => {
@@ -1532,10 +1630,34 @@ router.get('/fuel/near', (req, res) => {
 
 router.get('/fuel', auth.requireRoles('owner', 'editor'), (req, res) => {
   const info = db.fuelFeedInfo(T());
-  const trucks = db.fleetSnapshot(T())
-    .filter(t => t.lat != null && t.lon != null)
-    .map(t => ({ ...t, stops: db.nearestFuelStops(t.lat, t.lon, 60, 3, T()) }));
-  res.send(v.fuelPage(req.user, info, trucks, req.query));
+  const FP = require('./fuelplan');
+  // One card per truck: every tractor on the roster, matched against its
+  // latest Motive position. Trucks with no position still get a card —
+  // with an honest "no position" note instead of invented stops.
+  const posByUnit = new Map(db.listMotivePositions(T()).map(p => [String(p.unit).toUpperCase(), p]));
+  const seen = new Set();
+  const cards = [];
+  for (const t of db.listTrucks(T())) {
+    if (!t.unit_number || t.type === 'trailer') continue;
+    if (t.status && t.status !== 'active') continue;
+    const key = String(t.unit_number).toUpperCase();
+    seen.add(key);
+    const p = posByUnit.get(key);
+    cards.push(p ? FP.bestForTruck(db, T(), p) : {
+      unit: t.unit_number, driver_name: null, place: null, recorded_at: null,
+      position: null, stops: [], note: 'No current position for this truck — cannot match stops.',
+    });
+  }
+  for (const [key, p] of posByUnit) {
+    if (!seen.has(key)) cards.push(FP.bestForTruck(db, T(), p));
+  }
+  cards.sort((a, b) => String(a.unit).localeCompare(String(b.unit), undefined, { numeric: true }));
+  // ALGO's own fuel purchase record (reconciles against Pilot's later
+  // rebate/credit — Pilot has issued no discounts yet). Brand is read
+  // from the expense notes where the note names one; null = not stated.
+  const purchases = db.listFuelPurchases(T(), 200)
+    .map(e => ({ ...e, brand: FP.brandFromNotes(e.notes) }));
+  res.send(v.fuelPage(req.user, info, cards, req.query, purchases));
 });
 
 const fuelUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });router.post('/fuel/upload', auth.requireRoles('owner', 'editor'), fuelUpload.single('feed'), (req, res) => {

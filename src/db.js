@@ -203,7 +203,10 @@ CREATE TABLE IF NOT EXISTS escrow_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_escrow_driver ON escrow_entries(tenant_id, driver_id, date);
 
--- fuel discount feed (e.g. RXO daily price feed): stops geocoded from city/state
+-- fuel discount feed (RXO daily price feed today; multi-source since
+-- Nov 29 2026: the network column is the price source — RXO | PILOT | ...
+-- — and brand is the chain on the sign, so Pilot/Flying J stops can join
+-- the same table later with no schema change)
 CREATE TABLE IF NOT EXISTS fuel_stops (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id  TEXT NOT NULL,
@@ -216,7 +219,9 @@ CREATE TABLE IF NOT EXISTS fuel_stops (
   cust_price REAL NOT NULL,
   savings    REAL NOT NULL,
   lat        REAL NOT NULL,
-  lon        REAL NOT NULL
+  lon        REAL NOT NULL,
+  network    TEXT NOT NULL DEFAULT 'RXO',
+  brand      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_fuel_stops_geo ON fuel_stops(tenant_id, lat, lon);
 
@@ -442,6 +447,13 @@ function migrate() {
   if (!lcols.includes('detention_cents')) db.exec(`ALTER TABLE loads ADD COLUMN detention_cents INTEGER`);
   if (!lcols.includes('accessorial_cents')) db.exec(`ALTER TABLE loads ADD COLUMN accessorial_cents INTEGER`);
   if (!lcols.includes('accessorial_notes')) db.exec(`ALTER TABLE loads ADD COLUMN accessorial_notes TEXT`);
+  // Fuel stops multi-source (Nov 29 2026): network = price source (RXO
+  // today; PILOT if priced Pilot data ever exists — see src/fuelplan.js),
+  // brand = the chain on the sign (Pilot, Love's, TA, ...). Existing rows
+  // are all RXO-feed rows, so the 'RXO' default is truthful for them.
+  const fcols = db.prepare(`PRAGMA table_info(fuel_stops)`).all().map(c => c.name);
+  if (fcols.length && !fcols.includes('network')) db.exec(`ALTER TABLE fuel_stops ADD COLUMN network TEXT NOT NULL DEFAULT 'RXO'`);
+  if (fcols.length && !fcols.includes('brand')) db.exec(`ALTER TABLE fuel_stops ADD COLUMN brand TEXT`);
   const scols = db.prepare(`PRAGMA table_info(sessions)`).all().map(c => c.name);
   // NOTE: plain nullable column on purpose — SQLite's ALTER TABLE rejects
   // expression defaults like (datetime('now')) on some builds, which crashed
@@ -586,30 +598,74 @@ migrate();
 
 // ---- fuel discount feed ----
 function fuelFeedInfo(tenantId = TENANT) {
-  const row = db.prepare(
-    `SELECT feed_date, COUNT(*) AS n FROM fuel_stops WHERE tenant_id = ? GROUP BY feed_date
-     ORDER BY feed_date DESC LIMIT 1`).get(tenantId);
+  const total = db.prepare('SELECT COUNT(*) AS n FROM fuel_stops WHERE tenant_id = ?').get(tenantId).n;
+  const latest = db.prepare(
+    'SELECT feed_date FROM fuel_stops WHERE tenant_id = ? ORDER BY feed_date DESC LIMIT 1').get(tenantId);
   const src = db.prepare(`SELECT v FROM meta WHERE k = 'fuel_feed_source'`).get();
-  return { feed_date: row ? row.feed_date : null, count: row ? row.n : 0, source: src ? src.v : null };
+  // Latest feed per price network (RXO today; PILOT joins here if priced
+  // Pilot data ever exists — no schema change needed).
+  const networks = db.prepare(
+    `SELECT s.network AS network, s.feed_date AS feed_date, COUNT(*) AS n FROM fuel_stops s
+     WHERE s.tenant_id = ? AND s.feed_date = (
+       SELECT MAX(feed_date) FROM fuel_stops WHERE tenant_id = s.tenant_id AND network = s.network)
+     GROUP BY s.network, s.feed_date ORDER BY s.network`).all(tenantId);
+  return {
+    feed_date: latest ? latest.feed_date : null,
+    count: total,
+    source: src ? src.v : null,
+    networks,
+  };
 }
 
-function replaceFuelStops(stops, feedDate, source, tenantId = TENANT) {
-  const del = db.prepare('DELETE FROM fuel_stops WHERE tenant_id = ?');
+// Replace ONE network's stops with a new feed set. Other networks' rows
+// are untouched, so an RXO refresh can never wipe Pilot rows (or the
+// reverse) once a second priced source exists.
+function replaceFuelStops(stops, feedDate, source, tenantId = TENANT, network = 'RXO') {
+  const net = String(network || 'RXO').toUpperCase();
+  const del = db.prepare('DELETE FROM fuel_stops WHERE tenant_id = ? AND network = ?');
   const ins = db.prepare(`INSERT INTO fuel_stops
-    (tenant_id, feed_date, name, location, city, state, pump_price, cust_price, savings, lat, lon)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+    (tenant_id, feed_date, name, location, city, state, pump_price, cust_price, savings, lat, lon, network, brand)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   db.exec('BEGIN');
   try {
-    del.run(tenantId);
+    del.run(tenantId, net);
     for (const s of stops) {
       ins.run(tenantId, feedDate, s.name, s.location || null, s.city || null, s.state || null,
-        s.pump, s.price, s.savings, s.lat, s.lon);
+        s.pump, s.price, s.savings, s.lat, s.lon,
+        String(s.network || net).toUpperCase(), s.brand || null);
     }
     db.prepare(`INSERT INTO meta (k,v) VALUES ('fuel_feed_source',?)
       ON CONFLICT(k) DO UPDATE SET v = excluded.v`).run(source || '');
+    db.prepare(`INSERT INTO meta (k,v) VALUES (?,?)
+      ON CONFLICT(k) DO UPDATE SET v = excluded.v`).run('fuel_feed_source_' + net, source || '');
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return stops.length;
+}
+
+// Every priced stop in the current feeds (all networks) — the route-plan
+// corridor math in src/fuelplan.js works over this set.
+function listFuelStops(tenantId = TENANT) {
+  return db.prepare(
+    `SELECT name, location, city, state, pump_price, cust_price, savings, lat, lon, network, brand, feed_date
+     FROM fuel_stops WHERE tenant_id = ?`).all(tenantId);
+}
+
+function findLoadByExternalId(externalId, tenantId = TENANT) {
+  return db.prepare('SELECT * FROM loads WHERE tenant_id = ? AND external_id = ?')
+    .get(tenantId, externalId);
+}
+
+// Recorded fuel purchases (expenses, category 'fuel') newest first, with
+// the truck label joined. This is ALGO's own running purchase record —
+// the record that reconciles against Pilot's later rebate/credit (Pilot
+// account 908241 has issued no discounts yet; see src/fuelplan.js).
+function listFuelPurchases(tenantId = TENANT, limit = 200) {
+  return db.prepare(`SELECT e.*,
+      COALESCE(t.unit_number, t.year || ' ' || t.make || ' ' || t.model) AS truck_label
+    FROM expenses e LEFT JOIN trucks t ON t.id = e.truck_id
+    WHERE e.tenant_id = ? AND e.category = 'fuel'
+    ORDER BY e.date DESC, e.id DESC LIMIT ?`).all(tenantId, limit);
 }
 
 // One-time seed from the bundled RXO feed snapshot (data/rxo-seed.json) so the
@@ -655,7 +711,7 @@ function haversineMi(lat1, lon1, lat2, lon2) {
 function nearestFuelStops(lat, lon, radiusMi = 60, limit = 5, tenantId = TENANT) {
   const dLat = radiusMi / 69.0, dLon = radiusMi / 53.0; // generous bbox; haversine filters exactly
   const rows = db.prepare(
-    `SELECT name, location, city, state, pump_price, cust_price, savings, lat, lon
+    `SELECT name, location, city, state, pump_price, cust_price, savings, lat, lon, network, brand
      FROM fuel_stops WHERE tenant_id = ? AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?`)
     .all(tenantId, lat - dLat, lat + dLat, lon - dLon, lon + dLon);
   const scored = [];
@@ -1275,5 +1331,6 @@ module.exports = {
   recordLogin, recordFailedLogin,
   upsertMotivePosition, listMotivePositions,
   fuelFeedInfo, replaceFuelStops, nearestFuelStops, deliveredLoadsLite,
+  listFuelStops, findLoadByExternalId, listFuelPurchases, haversineMi,
   getMeta, setMeta,
 };

@@ -367,7 +367,32 @@ ${fact.hold_reason ? `<dt>Hold reason</dt><dd style="text-align:left">${esc(fact
 }
 
 // Load detail: facts + rate confirmations / PODs. Upload + delete need editor/owner.
-function loadDetailPage(user, load, docs, q, fact = null) {
+// "Fuel plan for this route" section on the load detail (Nov 29 2026).
+// plan comes from src/fuelplan.js routeFuelPlan: ordered stops along the
+// pickup -> delivery corridor with the network badge (which card to
+// use). Unavailable plans show their reason — never a fabricated plan.
+function fuelPlanSection(plan) {
+  if (!plan) return '';
+  if (!plan.available) {
+    return `<h2>⛽ Fuel plan for this route</h2>
+<div class="card"><p class="mut" style="margin:0">${esc(plan.reason || 'Route plan unavailable for this load.')}</p></div>`;
+  }
+  const rows = plan.stops.map((s, i) => `<tr>
+<td class="num">${i + 1}</td><td>${esc(s.leg)}</td>
+<td><b>${esc(s.name)}</b>${s.network ? ` <span class="mut" style="border:1px solid currentColor;border-radius:8px;padding:0 6px;font-size:11px">${esc(s.network)}</span>` : ''}${s.location ? `<div class="mut">${esc(s.location)}</div>` : ''}</td>
+<td>${esc(s.city || '')}, ${esc(s.state || '')}</td>
+<td class="num"><b>$${Number(s.cust_price).toFixed(2)}</b></td>
+<td class="num">$${Number(s.pump_price).toFixed(2)}</td>
+<td class="num">$${Number(s.savings).toFixed(2)}</td>
+<td class="num">mi ${fmtNum(s.route_mi)}</td></tr>`).join('');
+  return `<h2>⛽ Fuel plan for this route</h2>
+<div class="card"><p class="mut" style="margin:0 0 8px">${esc(plan.origin.city)}, ${esc(plan.origin.state)} → ${esc(plan.destination.city)}, ${esc(plan.destination.state)} · ≈${fmtNum(plan.distance_mi)} mi (${esc(plan.distance_basis)}) · prices as of ${esc(plan.feed_date || '')}. Stops sit within ~60 mi of the direct line; confirm exact locations in Maps.</p>
+<div class="tblwrap"><table>
+<tr><th class="num">#</th><th>Leg</th><th>Stop</th><th>City</th><th class="num">Your price</th><th class="num">Pump</th><th class="num">Save/gal</th><th class="num">Route mi</th></tr>
+${rows}</table></div></div>`;
+}
+
+function loadDetailPage(user, load, docs, q, fact = null, fuelPlan = null) {
   const canE = user.role === 'owner' || user.role === 'editor';
   const gross = (load.linehaul_cents || 0) + (load.fsc_cents || 0);
   const body = `${flash(q)}
@@ -392,6 +417,7 @@ ${load.detention_cents ? `<dt>Detention</dt><dd>${fmtMoney(load.detention_cents)
 ${load.accessorial_cents ? `<dt>Accessorials</dt><dd>${fmtMoney(load.accessorial_cents)}${load.accessorial_notes ? ' — ' + esc(load.accessorial_notes) : ''}</dd>` : ''}
 </dl></div>
 ${factoringCard(load, fact)}
+${fuelPlanSection(fuelPlan)}
 <h2>Documents — rate confirmations &amp; PODs</h2>
 ${docsTable(docs, { canManage: canE, docBase: '/documents' })}
 ${canE ? `<h2>Attach documents</h2>
@@ -864,7 +890,7 @@ navigator.geolocation.watchPosition(send,
 <button class="btn">Start trip</button></form></div>`;
   const fuelCard = `
 <div class="card" style="margin-bottom:12px">
-<p style="margin:0 0 6px"><b>⛽ Best fuel near you</b> <span class="mut">(RXO discounts)</span></p>
+<p style="margin:0 0 6px"><b>⛽ Best fuel near you</b> <span class="mut">(fuel discounts)</span></p>
 <div id="fuelbox"><p class="mut" style="margin:0">Finding stops…</p></div>
 </div>
 <script>(function(){
@@ -881,6 +907,7 @@ function render(j){
       +'<div style="display:flex;justify-content:space-between;align-items:baseline">'
       +'<b>'+(i===0?'⭐ ':'')+escHtml(s.name)+'</b><span style="font-size:18px"><b>'+money(s.cust_price)+'</b>/gal</span></div>'
       +'<div class="mut">'+escHtml(s.city)+', '+escHtml(s.state)+' · ~'+s.distance_mi+' mi away · pump '+money(s.pump_price)
+      +(s.network?' · pay with: <b>'+escHtml(s.network)+'</b>':'')
       +' · <span style="color:#4ade80">save '+money(s.savings)+'/gal</span></div>'
       +(s.location?'<div class="mut">'+escHtml(s.location)+'</div>':'')
       +'<div style="margin-top:4px"><a href="https://www.google.com/maps/search/?api=1&query='+q+'" target="_blank" rel="noopener">Open in Maps →</a></div></div>';
@@ -1152,35 +1179,79 @@ ${rows || '<tr><td colspan="3" class="mut">No keys yet — generate one on the U
 }
 
 // ---------- fuel discounts (owner/editor) ----------
-function fuelPage(user, info, trucks, q) {
+// Trucks arrive as bestForTruck cards (src/fuelplan.js): unit, driver,
+// latest Motive place + as-of time, top stops, and an honest note when a
+// truck has no position or no stops near. Purchases are ALGO's recorded
+// fuel expenses — the running record that reconciles against Pilot's
+// later rebate/credit (Pilot has issued no discounts yet, and publishes
+// no per-stop prices to us, so no Pilot prices are ever shown here).
+function fuelPage(user, info, trucks, q, purchases = []) {
+  const netBadge = (n) => n ? ` <span class="mut" style="border:1px solid currentColor;border-radius:8px;padding:0 6px;font-size:11px">${esc(n)}</span>` : '';
   const truckSections = (trucks || []).map(t => {
-    const rows = (t.stops || []).map((s, i) => `<tr>
-<td>${i === 0 ? '⭐ ' : ''}${esc(s.name)}</td><td>${esc(s.city || '')}, ${esc(s.state || '')}</td>
+    const rows = (t.stops || []).slice(0, 3).map((s, i) => `<tr>
+<td>${i === 0 ? '⭐ ' : ''}${esc(s.name)}${netBadge(s.network)}${s.location ? `<div class="mut">${esc(s.location)}</div>` : ''}</td><td>${esc(s.city || '')}, ${esc(s.state || '')}</td>
 <td class="num">~${s.distance_mi} mi</td>
 <td class="num"><b>$${Number(s.cust_price).toFixed(2)}</b></td>
 <td class="num">$${Number(s.pump_price).toFixed(2)}</td>
 <td class="num">$${Number(s.savings).toFixed(2)}</td></tr>`).join('');
-    return `<h2>${esc(t.driver_name)} — live trip</h2>
-<p class="mut" style="margin-bottom:8px">${esc(t.origin || '')} → ${esc(t.destination || '')} · last fix ${esc(t.recorded_at || '')}</p>
+    const head = `<h2>Unit ${esc(t.unit || '')}${t.driver_name ? ` — ${esc(t.driver_name)}` : ''}</h2>
+<p class="mut" style="margin-bottom:8px">${t.place ? `${esc(t.place)} · ` : ''}${t.recorded_at ? `position as of ${esc(t.recorded_at)}` : 'no position reported'}</p>`;
+    return `${head}
 ${rows ? `<div class="tblwrap"><table>
 <tr><th>Stop</th><th>City</th><th class="num">Distance</th><th class="num">Your price</th><th class="num">Pump</th><th class="num">Save/gal</th></tr>
-${rows}</table></div>` : '<p class="mut">No discount stops within 60 miles of this truck in the current feed.</p>'}`;
+${rows}</table></div>` : `<p class="mut">${esc(t.note || 'No discount stops near this truck in the current feed.')}</p>`}`;
   }).join('');
+  const netLines = (info.networks || []).map(n =>
+    `<div><b>${esc(n.network)}</b>: ${Number(n.count).toLocaleString()} stops · priced as of ${esc(n.feed_date || '')}</div>`).join('');
+  // Purchase record: per-truck totals + Pilot/Flying J subtotal. Brand
+  // comes from the expense notes where the note names one — where it
+  // doesn't, the purchase still counts in the truck totals, just not in
+  // any brand bucket. Nothing is guessed.
+  const byTruck = new Map();
+  let pilotGal = 0, pilotAmt = 0, pilotN = 0;
+  for (const e of (purchases || [])) {
+    const k = e.truck_label || 'Unassigned';
+    const cur = byTruck.get(k) || { n: 0, gal: 0, amt: 0 };
+    cur.n++; cur.gal += Number(e.gallons || 0); cur.amt += Number(e.amount_cents || 0);
+    byTruck.set(k, cur);
+    if (e.brand === 'Pilot' || e.brand === 'Flying J' || e.brand === 'ONE9 (Pilot)') {
+      pilotN++; pilotGal += Number(e.gallons || 0); pilotAmt += Number(e.amount_cents || 0);
+    }
+  }
+  const truckTotals = [...byTruck.entries()].map(([k, t]) =>
+    `<tr><td>${esc(k)}</td><td class="num">${t.n}</td><td class="num">${t.gal ? fmtNum(Math.round(t.gal * 10) / 10) : '—'}</td><td class="num">${fmtMoney(t.amt)}</td></tr>`).join('');
+  const recentRows = (purchases || []).slice(0, 25).map(e => `<tr>
+<td>${esc(fmtDate(e.date))}</td><td>${esc(e.truck_label || '—')}</td><td>${esc(e.brand || '—')}</td>
+<td class="num">${e.gallons ? fmtNum(Math.round(Number(e.gallons) * 10) / 10) : '—'}</td>
+<td>${esc(e.fuel_state || '—')}</td><td class="num">${fmtMoney(e.amount_cents || 0)}</td>
+<td>${esc(e.notes || '')}</td></tr>`).join('');
   return layout({
     title: 'Fuel discounts', user, active: '/fuel',
     body: `<h1>Fuel discounts</h1>${flash(q)}
 <div class="card" style="margin-bottom:14px">
-<p style="margin:0 0 6px"><b>Current feed:</b> ${info.count ? `${info.count} stops · priced as of ${esc(info.feed_date || '')} · ${esc(info.source || '')}` : 'no feed loaded yet'}</p>
-<p class="mut" style="margin:0">Drivers see the best-value stops near them on their home page (price + distance). Stops are placed by city from the feed, so distances are approximate — drivers should confirm the exact location in Maps.</p>
+<p style="margin:0 0 6px"><b>Current feed:</b> ${info.count ? `${Number(info.count).toLocaleString()} stops · ${esc(info.source || '')}` : 'no feed loaded yet'}</p>
+${netLines}
+<p class="mut" style="margin:6px 0 0">Each truck's card shows its best stops from its latest Motive position (same state first, then price + distance). The badge on a stop is the price network — that's the card the driver uses there. Stops are placed by city from the feed, so distances are approximate — drivers should confirm the exact location in Maps.</p>
+</div>
+<div class="card" style="margin-bottom:14px">
+<p style="margin:0 0 6px"><b>Pilot / Flying J:</b> no per-stop Pilot prices exist to show — ALGO's Pilot account (908241) has not issued any discounts yet. What Pilot will credit back later is reconciled against ALGO's own purchase record below: <b>${pilotN} Pilot/Flying J purchases on record${pilotN ? ` · ${fmtNum(Math.round(pilotGal * 10) / 10)} gal · ${fmtMoney(pilotAmt)}` : ''}</b>. Brand is read from each expense's notes where the note names the station; purchases whose notes don't name a brand still count in the truck totals.</p>
 </div>
 <h2>Update the price feed</h2>
 <form class="f card" method="post" action="/fuel/upload" enctype="multipart/form-data">
 <div class="row"><label>RXO fuel discount report (.xlsx)</label>
 <input type="file" name="feed" accept=".xlsx,.xls,.csv" required></div>
 <button class="btn">Upload & replace prices</button>
-<p class="mut" style="margin-top:8px">Uploading replaces all current stop prices with the new file's.</p>
+<p class="mut" style="margin-top:8px">Uploading replaces the RXO stop prices with the new file's. (The daily routine also pushes the new report in automatically.)</p>
 </form>
-${truckSections || '<h2>Live trucks</h2><p class="mut">No trucks are on an active trip right now. When a driver starts a trip, their best nearby stops will show here.</p>'}`,
+${truckSections || '<h2>Trucks</h2><p class="mut">No trucks on the roster yet.</p>'}
+<h2>Fuel purchase record</h2>
+<p class="mut" style="margin-bottom:8px">Every recorded fuel expense by truck — the running record for reconciling card programs (Pilot rebate/credit, EFS, FleetOne). ${(purchases || []).length > 25 ? `Showing the latest 25 of ${purchases.length}.` : ''}</p>
+${(purchases || []).length ? `<div class="tblwrap"><table>
+<tr><th>Truck</th><th class="num">Purchases</th><th class="num">Gallons</th><th class="num">Total</th></tr>
+${truckTotals}</table></div>
+<div class="tblwrap" style="margin-top:10px"><table>
+<tr><th>Date</th><th>Truck</th><th>Brand (from notes)</th><th class="num">Gallons</th><th>State</th><th class="num">Amount</th><th>Notes</th></tr>
+${recentRows}</table></div>` : '<p class="mut">No fuel purchases recorded yet.</p>'}`,
   });
 }
 
