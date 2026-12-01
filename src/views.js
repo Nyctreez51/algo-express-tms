@@ -103,6 +103,7 @@ function navFor(user) {
     + link('/fuel-dashboard', 'Fuel dashboard', '/fuel-dashboard')
     + link('/performance', 'Performance', '/performance')
     + link('/reports', 'Reports', '/reports')
+    + link('/money', 'Money', '/money')
     + link('/brokers', 'Brokers', '/brokers')
     + link('/analyzer', 'Analyzer', '/analyzer')
     + link('/ratecon', 'Rate con', '/ratecon')
@@ -1592,6 +1593,86 @@ ${payTot}
 <p class="mut">Live now: the <a href="/factoring"><strong>factoring board</strong></a> tracks every invoice from draft to funded. On the roadmap: <strong>AR aging</strong> reads from those invoice records next; <strong>detention &amp; accessorials</strong> are captured on the load form now and report once volume exists; <strong>miles by state</strong> arrives with the Motive mileage import for IFTA. Nothing here estimates them in the meantime.</p>` });
 }
 
+// ---------- money page (PackMule-style business totals, Nov 30 2026) ----------
+// Three tabs over one filtered range/truck: Summary (business totals card),
+// Expenses (recorded rows), Payments (finalized settlements). Read-only.
+function moneyPage(user, d, q, trucks, presets) {
+  const tab = ['summary', 'expenses', 'payments'].includes(q.tab) ? q.tab : 'summary';
+  const s = d.summary;
+  const base = { from: d.from, to: d.to, truck: d.truckId || '' };
+  const qs = (extra) => {
+    const p = new URLSearchParams({ ...base, ...(extra || {}) });
+    if (!p.get('truck')) p.delete('truck');
+    return '/money?' + p.toString();
+  };
+  const trkOpts = `<option value="">All trucks</option>` + (trucks || []).filter(x => x.type === 'tractor').map(x => {
+    const label = x.unit_number || `${x.year || ''} ${x.make || ''} ${x.model || ''}`.trim();
+    return `<option value="${x.id}" ${String(q.truck) === String(x.id) ? 'selected' : ''}>${esc(label)}</option>`;
+  }).join('');
+  const truckName = d.truckId
+    ? esc(((trucks || []).find(x => x.id === d.truckId) || {}).unit_number || 'Selected truck')
+    : 'All trucks';
+  const extra = `<label style="margin:0">Truck</label><select name="truck" style="max-width:180px">${trkOpts}</select>`
+    + `<input type="hidden" name="tab" value="${tab}">`;
+  const tabBtn = (key, label) =>
+    `<a class="btn small ${tab === key ? '' : 'ghost'}" href="${qs({ tab: key })}">${label}</a>`;
+  const head = `<div class="rowflex" style="margin-bottom:12px"><h1 style="margin:0">Money</h1><div class="spacer"></div>`
+    + `<a class="btn" href="/expenses/new">+ Expense</a></div>`
+    + `${presetLinks(presets, '/money')}${rangeForm('/money', q, extra)}`
+    + `<div class="rowflex" style="margin-bottom:12px">${tabBtn('summary', 'Summary')}${tabBtn('expenses', 'Expenses')}${tabBtn('payments', 'Payments')}</div>`
+    + `<p class="mut" style="margin:0 0 12px">${esc(fmtDate(d.from))} – ${esc(fmtDate(d.to))} · ${truckName}</p>`;
+
+  let content = '';
+  if (tab === 'summary') {
+    const noMiles = s.loads - s.loadsWithMiles;
+    const footnote = s.loads === 0
+      ? 'No delivered loads in this range.'
+      : (noMiles > 0
+        ? `Per-mile figures use ${fmtNum(s.miles)} mi from the ${s.loadsWithMiles} of ${s.loads} delivered loads with miles recorded; ${noMiles} load${noMiles === 1 ? '' : 's'} without miles count in revenue but are excluded from the per-mile base.`
+        : `Per-mile figures use ${fmtNum(s.miles)} mi from all ${s.loads} delivered loads in range.`);
+    content = `<div class="card"><h2 style="margin-top:0">Your business totals</h2>
+<div class="tblwrap"><table>
+<tr><td>Total Revenue</td><td class="num">${fmtMoney(s.revenue)}</td></tr>
+<tr><td>Total Expenses</td><td class="num">− ${fmtMoney(s.expenses)}</td></tr>
+<tr><td><strong>Net Profit</strong></td><td class="num"><strong>${fmtMoney(s.net)}</strong></td></tr>
+</table></div>
+<div class="grid" style="margin-top:14px">
+${statCard('Profit Margin', s.revenue > 0 ? s.marginPct.toFixed(1) + '%' : '—', 'net ÷ revenue')}
+${statCard('Revenue per Mile', s.miles > 0 ? '$' + s.revenuePerMile.toFixed(2) : '—', 'revenue ÷ miles')}
+${statCard('Cost per Mile', s.miles > 0 ? '$' + s.costPerMile.toFixed(2) : '—', 'expenses ÷ miles')}
+${statCard('Profit per Mile', s.miles > 0 ? '$' + s.profitPerMile.toFixed(2) : '—', 'net ÷ miles')}
+</div>
+<p class="mut" style="margin:12px 0 0">${footnote}</p></div>
+<p class="mut">Revenue is gross (linehaul + fuel surcharge) on delivered loads; expenses are recorded expense rows. Driver pay lives in <a href="/reports">Reports</a> and <a href="/settlements">Settlements</a>.</p>`;
+  } else if (tab === 'expenses') {
+    const rows = d.expenseRows.map(e =>
+      `<tr><td>${esc(fmtDate(e.date))}</td><td>${esc(e.truck_label || '—')}</td>`
+      + `<td style="text-transform:capitalize">${esc(e.category)}</td>`
+      + `<td class="num">${fmtMoney(e.amount_cents)}</td><td>${esc(e.notes || '')}</td></tr>`
+    ).join('') || '<tr><td colspan="5" class="mut">No expenses recorded in this range.</td></tr>';
+    content = `<div class="tblwrap"><table><tr><th>Date</th><th>Truck</th><th>Category</th><th class="num">Amount</th><th>Notes</th></tr>
+${rows}
+<tr><td colspan="3"><strong>Total</strong></td><td class="num"><strong>${fmtMoney(s.expenses)}</strong></td><td></td></tr>
+</table></div>`;
+  } else {
+    const rows = d.payments.rows.map(p =>
+      `<tr><td>${esc(p.driver_name)}</td><td>${esc(fmtWeekRange(p.week_start))}</td>`
+      + `<td class="num">${fmtMoney(p.gross_cents)}</td><td class="num">${fmtMoney(p.pay_cents)}</td>`
+      + `<td class="num">${fmtMoney(p.escrow_cents)}</td><td class="num">${fmtMoney(p.adjustments_cents)}</td>`
+      + `<td class="num">${fmtMoney(p.net_cents)}</td></tr>`
+    ).join('') || '<tr><td colspan="7" class="mut">No finalized settlements with a pay week in this range.</td></tr>';
+    const totRow = d.payments.rows.length
+      ? `<tr><td colspan="6"><strong>Total net paid</strong></td><td class="num"><strong>${fmtMoney(d.payments.totalNet)}</strong></td></tr>` : '';
+    content = `${d.truckId ? '<p class="mut" style="margin:0 0 12px">Settlements are per driver, not per truck — the truck filter does not apply to payments.</p>' : ''}
+<div class="tblwrap"><table><tr><th>Driver</th><th>Pay week</th><th class="num">Load gross</th><th class="num">Pay</th><th class="num">Escrow</th><th class="num">Adjustments</th><th class="num">Net paid</th></tr>
+${rows}
+${totRow}
+</table></div>
+<p class="mut">Finalized settlements only — drafts are not pay yet.</p>`;
+  }
+  return layout({ title: 'Money', user, active: '/money', body: head + content });
+}
+
 // ---------- factoring (Phase A board) ----------
 function factStatusPill(s) {
   return `<span class="pill ${FACT_STATUS_PILL[s] || ''}">${esc(s)}</span>`;
@@ -1853,7 +1934,7 @@ module.exports = {
   usersPage, apiDocsPage,
   driverHome, driverLoads, driverLoadDetail, driverSettlements, driverAnalyzerPage,
   fleetPage, rateconPage, fuelPage, analyzerPage,
-  performancePage, fuelDashboardPage, reportsPage,
+  performancePage, fuelDashboardPage, reportsPage, moneyPage,
   factoringPage, factoringDetailPage, factoringSubmitPage,
   agentsPage, agentsLogPage,
 };

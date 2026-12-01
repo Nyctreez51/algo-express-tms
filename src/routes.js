@@ -925,6 +925,25 @@ router.get('/reports', auth.requireRoles('owner', 'editor', 'viewer'), (req, res
   res.send(v.reportsPage(req.user, d, req.query, reportPresets()));
 });
 
+// ---------- money page: business totals / expenses / payments (read-only) --
+const money = require('./money');
+function moneyPresets() {
+  const today = D.todayStr();
+  const [wFrom, wTo] = D.weekRange(D.weekStartOf(today));
+  const lmEnd = D.addDaysStr(today.slice(0, 7) + '-01', -1); // last day of last month
+  const [lmFrom, lmTo] = D.monthRange(lmEnd.slice(0, 7));
+  return [
+    { label: 'This week (Fri–Thu)', from: wFrom, to: wTo },
+    { label: 'This month', from: today.slice(0, 7) + '-01', to: today },
+    { label: 'Last month', from: lmFrom, to: lmTo },
+    { label: 'Year to date', from: D.yearStart(today), to: today },
+  ];
+}
+router.get('/money', auth.requireRoles('owner', 'editor', 'viewer'), (req, res) => {
+  const d = money.moneyData(req.query);
+  res.send(v.moneyPage(req.user, d, req.query, db.listTrucks(), moneyPresets()));
+});
+
 // ----- factoring board (Phase A) -----
 router.get('/factoring', auth.requireRoles('owner', 'editor', 'viewer'), (req, res) => {
   res.send(v.factoringPage(req.user, FACT.boardData(), req.query));
