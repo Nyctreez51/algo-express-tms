@@ -32,12 +32,26 @@ function addDaysStr(s, n) {
   return ymd(d);
 }
 
+// Strict YYYY-MM-DD that is also a real calendar date (2026-02-31 is not).
+function validYmd(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  return ymd(parseYmd(s)) === s;
+}
+
 // Friday (day 5) that starts the settlement week containing `dateStr`.
 function weekStartOf(dateStr) {
   const d = parseYmd(dateStr);
   const diff = (d.getDay() - 5 + 7) % 7; // days since Friday
   d.setDate(d.getDate() - diff);
   return ymd(d);
+}
+
+// Any date inside a settlement week -> that week's Friday; null when the
+// input is not a real YYYY-MM-DD date. Routes run user/API week input
+// through here so a Thursday (or any mid-week date) can never create or
+// address a bogus non-Friday settlement week.
+function normalizeWeekStart(dateStr) {
+  return validYmd(dateStr) ? weekStartOf(dateStr) : null;
 }
 
 // [friday, thursday] for a week-start Friday.
@@ -99,7 +113,7 @@ function fmtWeekRange(weekStart) {
 }
 
 module.exports = {
-  todayStr, parseYmd, addDaysStr, weekStartOf, weekRange,
+  todayStr, parseYmd, addDaysStr, validYmd, weekStartOf, normalizeWeekStart, weekRange,
   monthStart, yearStart, fmtMoney, fmtNum, fmtDate, fmtWeekRange,
   monthLabel, recentMonths, monthRange,
 };

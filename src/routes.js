@@ -85,6 +85,10 @@ function toNum(x, fb = 0) {
   return Number.isFinite(n) ? n : fb;
 }
 const T = () => db.TENANT;
+// Settlement-week input from a form/query: any real date snaps to its
+// week's Friday, anything else falls back to the current week — so no
+// route can address or create a bogus non-Friday settlement week.
+const weekInput = (x) => D.normalizeWeekStart(x) || D.weekStartOf(D.todayStr());
 
 // ---------- public ----------
 router.get('/', (req, res) => {
@@ -230,7 +234,11 @@ router.post('/api/v1/loads/upsert', apiAuth, express.json(), (req, res) => {
   // Factoring auto-draft hook: a load that lands delivered may be ready
   // to invoice (drafts only when a POD is already attached).
   FACT.ensureDraftOnDelivery(r.id, req.tenantId);
-  res.json({ ok: true, id: r.id, updated: r.updated });
+  // Tell the caller where the load landed for settlements (read back the
+  // STORED row: preserve-on-undefined fields may differ from the payload).
+  // No delivery_date on file -> settlement_week null, never guessed.
+  const info = pay.settlementInfoForLoad(db.getLoad(r.id, req.tenantId), req.tenantId);
+  res.json({ ok: true, id: r.id, updated: r.updated, ...info });
 });
 
 // Factoring write-back (X-API-Key): Merlin's factoring runs record RTS
@@ -511,6 +519,65 @@ router.post('/api/v1/brokers/upsert', apiAuth, express.json(), (req, res) => {
     email: b.email || null, phone: b.phone || null, notes: b.notes || null,
   }, req.tenantId);
   res.json({ ok: true, id: r.id, updated: r.updated });
+});
+
+// ---------- settlements + loads read API (X-API-Key, Dec 11 2026) ----------
+// Read-only reconciliation surface. Drafts compute live through src/pay.js
+// (payable lines + the separate pending projection), so a load added by
+// the sync API shows here on the next read with nothing to refresh.
+// ?week= accepts any date in the week and snaps to its Friday; omitted =
+// the current week; a malformed date is a 400, never a silent guess.
+router.get('/api/v1/settlements', apiAuth, (req, res) => {
+  let week = D.weekStartOf(D.todayStr());
+  if (req.query.week !== undefined) {
+    week = D.normalizeWeekStart(String(req.query.week));
+    if (!week) return res.status(400).json({ ok: false, error: 'week must be a real YYYY-MM-DD date' });
+  }
+  const settlements = db.listDrivers(req.tenantId)
+    .filter(d => d.status === 'active')
+    .map(d => {
+      const s = pay.buildSettlement(d.id, week, req.tenantId);
+      // Adjustment rows carry tenant_id; nothing internal leaves the API.
+      s.adjustments = s.adjustments.map(a => { const { tenant_id, ...rest } = a; return rest; });
+      return s;
+    });
+  res.json({ ok: true, week_start: week, week_end: D.weekRange(week)[1], settlements });
+});
+
+// Loads for reconciliation, explicit field list only: no broker contact
+// email/phone, no notes, no tenant or credential fields. Optional
+// ?from=&to= (YYYY-MM-DD) range on delivery_date, falling back to the
+// pickup date ONLY when delivery_date is missing, so a load with no
+// delivery date still surfaces in its pickup window instead of vanishing
+// (its delivery_date reads null and settlement_status says excluded).
+router.get('/api/v1/loads', apiAuth, (req, res) => {
+  const from = req.query.from === undefined ? null : String(req.query.from);
+  const to = req.query.to === undefined ? null : String(req.query.to);
+  if ((from && !D.validYmd(from)) || (to && !D.validYmd(to))) {
+    return res.status(400).json({ ok: false, error: 'from/to must be real YYYY-MM-DD dates' });
+  }
+  if (from && to && from > to) {
+    return res.status(400).json({ ok: false, error: 'from must not be after to' });
+  }
+  let sql = `SELECT l.id, l.external_id, l.date AS pickup_date, l.delivery_date,
+      l.status, l.driver_id, d.name AS driver_name,
+      l.truck_id, t.unit_number AS truck_unit,
+      l.origin, l.destination, l.broker,
+      l.loaded_miles, l.empty_miles, l.linehaul_cents, l.fsc_cents,
+      (l.linehaul_cents + l.fsc_cents) AS gross_cents,
+      l.detention_cents, l.accessorial_cents,
+      l.pay_override_cents, l.settlement_id
+    FROM loads l
+    LEFT JOIN drivers d ON d.id = l.driver_id
+    LEFT JOIN trucks t ON t.id = l.truck_id
+    WHERE l.tenant_id = ?`;
+  const params = [req.tenantId];
+  if (from) { sql += ' AND COALESCE(l.delivery_date, l.date) >= ?'; params.push(from); }
+  if (to) { sql += ' AND COALESCE(l.delivery_date, l.date) <= ?'; params.push(to); }
+  sql += ' ORDER BY COALESCE(l.delivery_date, l.date), l.id';
+  const loads = db.db.prepare(sql).all(...params)
+    .map(l => ({ ...l, ...pay.settlementInfoForLoad(l, req.tenantId) }));
+  res.json({ ok: true, from, to, loads });
 });
 
 // ---------- everything below needs a login ----------
@@ -829,6 +896,8 @@ function settlementWeek(weekStart) {
       escrow_withheld: s.escrow_cents, escrow_balance: s.escrow_balance_cents,
       adjustments: s.adjustments_cents, net: s.net_cents,
       status: s.status, exceptions: s.exceptions,
+      pending_lines: s.pending_lines, pending_loads: s.pending_loads,
+      pending_gross: s.pending_gross_cents, pending_pay: s.pending_pay_cents,
     };
   }).sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -841,8 +910,7 @@ function recentWeekStarts(n = 26) {
 }
 
 router.get('/settlements', auth.requireRoles('owner', 'editor', 'viewer'), (req, res) => {
-  let week = req.query.week || D.weekStartOf(D.todayStr());
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(week)) week = D.weekStartOf(D.todayStr());
+  const week = weekInput(req.query.week);
   res.send(v.settlementsPage(req.user, week, recentWeekStarts(), settlementWeek(week), req.query));
 });
 
@@ -850,7 +918,7 @@ router.get('/settlements', auth.requireRoles('owner', 'editor', 'viewer'), (req,
 // is posted). A finalized settlement never recomputes — its loads are
 // stamped so they can never be paid twice.
 router.post('/settlements/finalize', auth.canEdit, express.urlencoded({ extended: false }), (req, res) => {
-  const week = /^\d{4}-\d{2}-\d{2}$/.test(req.body.week || '') ? req.body.week : D.weekStartOf(D.todayStr());
+  const week = weekInput(req.body.week);
   const one = req.body.driver_id ? Number(req.body.driver_id) : null;
   const drivers = db.listDrivers(T()).filter(d => d.status === 'active' && (!one || d.id === one));
   const done = [], skipped = [];
@@ -871,7 +939,7 @@ router.post('/settlements/finalize', auth.canEdit, express.urlencoded({ extended
 // in a later week (that is exactly how Robert's $293 true-up is handled).
 router.post('/settlements/adjustments', auth.canEdit, express.urlencoded({ extended: false }), (req, res) => {
   const b = req.body;
-  const week = /^\d{4}-\d{2}-\d{2}$/.test(b.week || '') ? b.week : D.weekStartOf(D.todayStr());
+  const week = weekInput(b.week);
   const driverId = Number(b.driver_id);
   const kind = ['advance', 'deduction', 'reimbursement', 'carryover'].includes(b.kind) ? b.kind : null;
   const cents = Math.round(Number(b.amount) * 100);
@@ -1109,9 +1177,14 @@ router.post('/drivers/:id/escrow', auth.canEdit, express.urlencoded({ extended: 
     entry_type: type, notes: (b.notes || '').trim() || null });
   res.redirect(`/drivers/${id}/escrow?ok=Escrow+entry+recorded.`);
 });
-// one-click $100 weekly withholding for every active driver
+// one-click $100 weekly withholding for every active driver. Still fully
+// manual (nothing auto-withholds), but the form now defaults the date to
+// the SELECTED week's Friday and carries that week back: defaulting to
+// today meant a Friday click dated the withholding into the NEXT week
+// (Friday starts a week), so it never showed on the week being paid.
 router.post('/escrow/withhold-weekly', auth.canEdit, express.urlencoded({ extended: false }), (req, res) => {
-  const date = req.body.date || D.todayStr();
+  const week = D.normalizeWeekStart(req.body.week);
+  const date = D.validYmd(req.body.date) ? req.body.date : (week || D.todayStr());
   const drivers = db.listDrivers().filter(d => d.status === 'active');
   let n = 0;
   for (const d of drivers) {
@@ -1119,7 +1192,9 @@ router.post('/escrow/withhold-weekly', auth.canEdit, express.urlencoded({ extend
       entry_type: 'withholding', notes: 'Weekly $100 escrow withholding' });
     n++;
   }
-  res.redirect(`/settlements?ok=${n}+drivers+withheld+$100+escrow.`);
+  const q = new URLSearchParams({ ok: `${n} drivers withheld $100 escrow.` });
+  if (week) q.set('week', week);
+  res.redirect('/settlements?' + q.toString());
 });
 
 // ----- trucks -----

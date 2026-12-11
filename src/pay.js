@@ -25,6 +25,15 @@
 //    later week (settlement_adjustments).
 //  - YTD pay = sum of pay over FINALIZED settlements (+ the current draft
 //    when previewing). Never recomputed from loads.
+//  - Pending (Dec 11 2026): a DRAFT also carries, separately, the unsettled
+//    non-delivered/non-cancelled loads whose delivery_date falls in the
+//    selected week (booked / in_transit), with projected pay, so the page
+//    updates itself as loads are added. Pending is display-only: it is
+//    never in gross/pay/escrow/adjustments/net/YTD, a pending exception
+//    never blocks finalizing, and finalizing still stamps payable lines
+//    only. A finalized week reports no pending (frozen); an undelivered
+//    load left in a finalized week surfaces again only once delivered,
+//    as a roll-in to the next draft week.
 'use strict';
 
 const db = require('./db');
@@ -128,10 +137,62 @@ function payableLoads(driverId, weekStart, tenantId = T()) {
   ).all(tenantId, driverId, w1);
 }
 
+// Loads PENDING for (driver, week): not yet delivered, not cancelled, not
+// stamped into a settlement, and scheduled to deliver INSIDE the selected
+// Fri-Thu week. Unlike payable loads these do not roll in from earlier
+// weeks — an old undelivered load is stale dispatch data, not this week's
+// projection — and a load with no delivery_date is never guessed into a
+// week. Status spelling in the app is 'cancelled'; 'canceled' is excluded
+// too so an API payload can never project pay for a dead load.
+function pendingLoads(driverId, weekStart, tenantId = T()) {
+  const [w0, w1] = D.weekRange(weekStart);
+  return db.db.prepare(
+    `SELECT * FROM loads
+     WHERE tenant_id = ? AND driver_id = ?
+       AND status NOT IN ('delivered', 'cancelled', 'canceled')
+       AND settlement_id IS NULL
+       AND delivery_date IS NOT NULL AND delivery_date >= ? AND delivery_date <= ?
+     ORDER BY delivery_date, id`
+  ).all(tenantId, driverId, w0, w1);
+}
+
 function getSettlement(driverId, weekStart, tenantId = T()) {
   return db.db.prepare(
     `SELECT * FROM settlements WHERE tenant_id = ? AND driver_id = ? AND week_start = ?`
   ).get(tenantId, driverId, weekStart) || null;
+}
+
+// Where ONE load stands with settlements, for the sync API responses.
+// Mirrors buildSettlement exactly: { settlement_week (Friday or null),
+// settlement_status: 'payable' | 'pending' | 'excluded', settlement_reason }.
+// A delivery_date is never guessed — without one the load is in no week.
+function settlementInfoForLoad(load, tenantId = T()) {
+  const excluded = (week, reason) => ({ settlement_week: week, settlement_status: 'excluded', settlement_reason: reason });
+  if (!load) return excluded(null, 'load not found');
+  const deliveryWeek = D.validYmd(load.delivery_date) ? D.weekStartOf(load.delivery_date) : null;
+  if (load.settlement_id != null) {
+    // Report the week it was actually paid in (a roll-in was paid later
+    // than its delivery week), falling back to the delivery week.
+    const s = db.db.prepare('SELECT week_start FROM settlements WHERE id = ? AND tenant_id = ?')
+      .get(load.settlement_id, tenantId);
+    return excluded(s ? s.week_start : deliveryWeek, 'already stamped into a finalized settlement');
+  }
+  if (!deliveryWeek) return excluded(null, 'no delivery_date on file — not placed in a settlement week');
+  if (load.status === 'cancelled' || load.status === 'canceled') return excluded(deliveryWeek, 'cancelled');
+  if (!load.driver_id) return excluded(deliveryWeek, 'no driver assigned');
+  const res = payForLoad(profileFor(load.driver_id, load.delivery_date, tenantId), load);
+  const fin = getSettlement(load.driver_id, deliveryWeek, tenantId);
+  const weekFinalized = !!(fin && fin.status === 'finalized');
+  if (load.status === 'delivered') {
+    if (res.exception) return excluded(deliveryWeek, res.exception);
+    return { settlement_week: deliveryWeek, settlement_status: 'payable',
+      settlement_reason: weekFinalized ? 'delivery week is finalized — rolls into the next draft week' : null };
+  }
+  if (weekFinalized) {
+    return excluded(deliveryWeek, 'delivery week is finalized — will roll in once delivered');
+  }
+  return { settlement_week: deliveryWeek, settlement_status: 'pending',
+    settlement_reason: res.exception || 'not delivered yet' };
 }
 
 function listAdjustments(driverId, weekStart, tenantId = T()) {
@@ -166,7 +227,10 @@ function ytdPay(driverId, tenantId = T()) {
 // { driver_id, name, week_start, status, lines[], exceptions[],
 //   loads, miles, loaded_miles, gross_cents, pay_cents, escrow_cents,
 //   adjustments[], adjustments_cents, net_cents, pay_basis,
-//   ytd_pay_cents, ytd_loads, escrow_balance_cents, settlement_id }
+//   ytd_pay_cents, ytd_loads, escrow_balance_cents, settlement_id,
+//   pending_lines[], pending_loads, pending_gross_cents, pending_pay_cents }
+// The pending_* fields are a display-only projection (see header): always
+// empty on a finalized week, never part of any payable total.
 function buildSettlement(driverId, weekStart, tenantId = T()) {
   const [w0, w1] = D.weekRange(weekStart);
   const drv = db.getDriver(driverId, tenantId);
@@ -196,6 +260,8 @@ function buildSettlement(driverId, weekStart, tenantId = T()) {
       pay_basis: basisProfile ? basisLabelForStored(basisProfile, fin) : '',
       ytd_pay_cents: ytd.pay_cents, ytd_loads: ytd.loads,
       escrow_balance_cents: escrowBalance,
+      // Frozen: no projection on a finalized week, ever.
+      pending_lines: [], pending_loads: 0, pending_gross_cents: 0, pending_pay_cents: 0,
     };
   }
 
@@ -225,6 +291,32 @@ function buildSettlement(driverId, weekStart, tenantId = T()) {
     });
     gross += lgross; pay += res.pay_cents; loadedMiles += load.loaded_miles || 0;
   }
+  // Pending projection: same per-load pay engine, kept wholly separate
+  // from the payable totals above. A pending load that could not be paid
+  // as-is (e.g. no FSC split) still shows, at $0 projected pay with the
+  // reason — and it is NOT added to `exceptions`, so it can never block
+  // finalizing the loads that did deliver.
+  const pendingLines = [];
+  let pendingGross = 0, pendingPay = 0;
+  for (const load of pendingLoads(driverId, weekStart, tenantId)) {
+    const profile = profileFor(driverId, load.delivery_date, tenantId);
+    const res = payForLoad(profile, load);
+    const lgross = (load.linehaul_cents || 0) + (load.fsc_cents || 0);
+    pendingLines.push({
+      load_id: load.id, external_id: load.external_id,
+      pickup_date: load.date, delivery_date: load.delivery_date,
+      origin: load.origin, destination: load.destination, broker: load.broker,
+      status: load.status,
+      pay_type: load.pay_override_cents != null ? 'flat_override' : (profile ? profile.pay_type : null),
+      loaded_miles: load.loaded_miles || 0,
+      gross_cents: lgross, linehaul_cents: load.linehaul_cents || 0,
+      fsc_cents: load.fsc_cents || 0,
+      pay_cents: res.exception ? 0 : res.pay_cents,
+      exception: res.exception || null,
+    });
+    pendingGross += lgross;
+    pendingPay += res.exception ? 0 : res.pay_cents;
+  }
   const adjustments = listAdjustments(driverId, weekStart, tenantId);
   const adjCents = adjustments.reduce((s, a) => s + a.amount_cents, 0);
   const escrow = db.escrowWithheld(driverId, w0, w1, tenantId);
@@ -239,6 +331,8 @@ function buildSettlement(driverId, weekStart, tenantId = T()) {
     pay_basis: basisLabels.size ? [...basisLabels].join('; ') : payBasisLabel(profileNow),
     ytd_pay_cents: ytd.pay_cents + pay, ytd_loads: ytd.loads + lines.length,
     escrow_balance_cents: escrowBalance,
+    pending_lines: pendingLines, pending_loads: pendingLines.length,
+    pending_gross_cents: pendingGross, pending_pay_cents: pendingPay,
   };
 }
 
@@ -304,7 +398,8 @@ function finalizeSettlement(driverId, weekStart, tenantId = T()) {
 
 module.exports = {
   roundCents, profileFor, currentProfile, fscRateFor, splitFallback,
-  payForLoad, payBasisLabel, payableLoads, getSettlement,
+  payForLoad, payBasisLabel, payableLoads, pendingLoads, getSettlement,
+  settlementInfoForLoad,
   listAdjustments, createAdjustment, ytdPay,
   buildSettlement, finalizeSettlement,
 };

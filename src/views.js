@@ -532,34 +532,44 @@ function settlementsPage(user, weekStart, weeks, rows, q) {
       ? `<div style="font-size:11px;color:var(--danger)">${r.exceptions.length} load(s) held: no FSC split on file</div>` : '';
     const finBtn = canE && r.status !== 'finalized' && (r.loads > 0 || r.adjustments !== 0)
       ? `<form method="post" action="/settlements/finalize" style="display:inline" onsubmit="return confirm('Finalize ${esc(r.name)} for this week? A finalized settlement is frozen and its loads can never be paid twice.')"><input type="hidden" name="week" value="${esc(weekStart)}"><input type="hidden" name="driver_id" value="${r.id}"><button class="btn small">Finalize</button></form>` : '';
+    // Pending = booked / in-transit loads delivering this week. Live on
+    // every page load (drafts recompute), display-only: never in net due.
+    const pendLines = (r.pending_lines || []).map(l =>
+      `<div class="mut" style="font-size:11px">${esc(String(l.external_id || ('#' + l.load_id)).replace(/^load-/, ''))} · ${esc(l.status)} · ${esc(fmtDate(l.delivery_date))}${l.exception ? ` <span style="color:var(--danger)">$0 projected: ${esc(l.exception)}</span>` : ''}</div>`).join('');
+    const pend = r.pending_loads
+      ? `${r.pending_loads} load(s)<div class="mut" style="font-size:11px">projected pay ${fmtMoney(r.pending_pay || 0)} · gross ${fmtMoney(r.pending_gross || 0)}</div>${pendLines}`
+      : '—';
     return `<tr><td>${esc(r.name)}<div class="mut" style="font-size:11px">${r.status === 'finalized' ? 'finalized — frozen' : 'draft'}</div></td><td class="num">${r.loads}</td>
 <td class="num">${fmtNum(r.miles)}</td><td class="num">${fmtMoney(r.gross)}</td>
 <td class="num">${fmtMoney(r.pay)}<div class="mut" style="font-size:11px">${esc(r.pay_basis || '')}</div>${warn}</td><td class="num">${fmtMoney(r.ytd_pay)}</td>
 <td class="num">${fmtMoney(r.escrow_withheld)}<div class="mut" style="font-size:11px">bal ${fmtMoney(r.escrow_balance || 0)}</div></td>
 <td class="num">${signed(r.adjustments || 0)}</td>
 <td class="num"><b>${fmtMoney(r.net)}</b></td>
+<td class="num">${pend}</td>
 <td>${finBtn}</td></tr>`;
   }).join('');
   const tot = rows.reduce((a, r) => ({
     loads: a.loads + r.loads, gross: a.gross + r.gross, pay: a.pay + r.pay,
     escrow: a.escrow + (r.escrow_withheld || 0), adj: a.adj + (r.adjustments || 0), net: a.net + (r.net || 0),
-  }), { loads: 0, gross: 0, pay: 0, escrow: 0, adj: 0, net: 0 });
+    pendLoads: a.pendLoads + (r.pending_loads || 0), pendPay: a.pendPay + (r.pending_pay || 0),
+  }), { loads: 0, gross: 0, pay: 0, escrow: 0, adj: 0, net: 0, pendLoads: 0, pendPay: 0 });
   const totRow = rows.length ? `<tr style="border-top:2px solid var(--border)"><td><b>Total cash out (ACH)</b></td><td class="num"><b>${tot.loads}</b></td><td></td>
 <td class="num"><b>${fmtMoney(tot.gross)}</b></td><td class="num"><b>${fmtMoney(tot.pay)}</b></td><td></td>
 <td class="num"><b>${fmtMoney(tot.escrow)}</b></td><td class="num"><b>${signed(tot.adj)}</b></td>
-<td class="num"><b>${fmtMoney(tot.net)}</b></td><td></td></tr>` : '';
+<td class="num"><b>${fmtMoney(tot.net)}</b></td>
+<td class="num">${tot.pendLoads ? `${tot.pendLoads} load(s)<div class="mut" style="font-size:11px">projected pay ${fmtMoney(tot.pendPay)} — not in ACH</div>` : '—'}</td><td></td></tr>` : '';
   const drvOpts = rows.map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join('');
   return layout({
     title: 'Settlements', user, active: '/settlements',
     body: `<h1>Settlements</h1>
-<p class="mut" style="margin-bottom:10px">Settlement week runs <b>Friday → Thursday</b> by <b>delivery date</b> — a load delivered by Thursday is paid that Friday, and a load delivered earlier but never paid rolls in. Each driver is paid on his own deal (pay profile): <b>% of gross</b>, <b>% of linehaul</b> after the FSC split, or <b>$ per loaded mile</b>. YTD pay is the sum of <b>finalized</b> settlements. Finalize a week to freeze it — finalized loads can never be paid twice, and corrections land as adjustments in a later week.</p>
+<p class="mut" style="margin-bottom:10px">Settlement week runs <b>Friday → Thursday</b> by <b>delivery date</b> — a load delivered by Thursday is paid that Friday, and a load delivered earlier but never paid rolls in. Each driver is paid on his own deal (pay profile): <b>% of gross</b>, <b>% of linehaul</b> after the FSC split, or <b>$ per loaded mile</b>. YTD pay is the sum of <b>finalized</b> settlements. Finalize a week to freeze it — finalized loads can never be paid twice, and corrections land as adjustments in a later week. <b>Pending</b> updates itself as loads are added: booked / in-transit loads delivering this week, with projected pay — a projection only, <b>not in net due</b> until the load delivers.</p>
 ${flash(q)}
 <form method="get" action="/settlements" class="rowflex" style="margin-bottom:12px">
 <label style="margin:0">Week</label>
 <select name="week" onchange="this.form.submit()" style="max-width:320px">${opts}</select></form>
 <div class="tblwrap"><table>
-<tr><th>Driver</th><th class="num">Loads</th><th class="num">Loaded mi</th><th class="num">Gross</th><th class="num">Pay</th><th class="num">YTD pay</th><th class="num">Escrow</th><th class="num">Adjustments</th><th class="num">Net due</th><th></th></tr>
-${body}${totRow || '<tr><td colspan="10" class="mut">No loads this week.</td></tr>'}</table></div>
+<tr><th>Driver</th><th class="num">Loads</th><th class="num">Loaded mi</th><th class="num">Gross</th><th class="num">Pay</th><th class="num">YTD pay</th><th class="num">Escrow</th><th class="num">Adjustments</th><th class="num">Net due</th><th class="num">Pending (not in net due)</th><th></th></tr>
+${body}${totRow || '<tr><td colspan="11" class="mut">No loads this week.</td></tr>'}</table></div>
 ${canE ? `<h2 style="margin-top:18px">Record an adjustment</h2>
 <form class="f card" method="post" action="/settlements/adjustments">
 <input type="hidden" name="week" value="${esc(weekStart)}">
@@ -577,8 +587,9 @@ ${canE ? `<h2 style="margin-top:18px">Record an adjustment</h2>
 <p class="mut" style="margin-top:8px">Adjustments land on the week shown above. A finalized week is frozen — corrections go in a later week.</p>
 </form>
 <form method="post" action="/escrow/withhold-weekly" style="margin-top:12px" class="rowflex">
+<input type="hidden" name="week" value="${esc(weekStart)}">
 <label style="margin:0">Record <b>$100</b> escrow withholding for all active drivers</label>
-<input type="date" name="date" value="${esc(todayStr())}" style="max-width:170px">
+<input type="date" name="date" value="${esc(weekStart)}" style="max-width:170px">
 <button class="btn small">Withhold $100 each</button></form>` : ''}`,
   });
 }
