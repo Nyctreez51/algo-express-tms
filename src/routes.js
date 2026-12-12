@@ -1088,8 +1088,38 @@ router.post('/agents/run/:agent', auth.ownerOnly, (req, res) => {
   const agent = String(req.params.agent || '');
   if (!AG.AGENTS[agent]) return res.status(404).send('Unknown agent');
   const r = AG.runScan(agent);
+  if (r.error) return res.redirect('/agents?err=' + encodeURIComponent(r.error));
   res.redirect('/agents?ok=' + encodeURIComponent(
-    `${AG.AGENTS[agent].label} scan ran: ${r.proposed} new proposal(s)${r.stub ? ' (stub — framework only in Phase 1)' : ''}.`));
+    `${AG.AGENTS[agent].label} scan ran: ${r.proposed} new proposal(s), ${r.alreadyPending || 0} already pending${r.stub ? ' (stub — framework only in Phase 1)' : ''}.`));
+});
+// "Run scans" on the approvals queue (Tree, Dec 12 2026): existing Finance
+// + Safety scans only. Propose-only, deduped, kill-switch gated in agents.js.
+router.post('/agents/run-scans', auth.ownerOnly, (req, res) => {
+  const r = AG.runAllScans(req.user.email);
+  if (!r.ok) return res.redirect('/agents?err=' + encodeURIComponent(r.error));
+  const msg = `Scans ran: Finance ${r.results.finance.proposed} new / ${r.results.finance.alreadyPending || 0} already pending, `
+    + `Safety ${r.results.safety.proposed} new / ${r.results.safety.alreadyPending || 0} already pending. `
+    + 'Nothing approved or applied — new proposals are waiting below.'
+    + (r.errors.length ? ` Errors: ${r.errors.join('; ')}` : '');
+  res.redirect('/agents?' + (r.errors.length ? 'err=' : 'ok=') + encodeURIComponent(msg));
+});
+// Bulk decisions (Tree, Dec 12 2026): Approve all, or select. First post
+// renders the confirmation page (count + skips); only the confirmed post
+// decides, through the same per-proposal gate in agents.js.
+router.post('/agents/actions/bulk', auth.ownerOnly, express.urlencoded({ extended: false }), (req, res) => {
+  const action = String(req.body.action || '');
+  const ids = req.body.ids;
+  if (req.body.confirmed !== '1') {
+    const plan = AG.bulkPlan(action, ids);
+    if (!plan.ok) return res.redirect('/agents?err=' + encodeURIComponent(plan.error));
+    return res.send(v.agentsBulkConfirmPage(req.user, plan));
+  }
+  const r = AG.bulkDecide(action, ids, req.user.email);
+  if (!r.ok) return res.redirect('/agents?err=' + encodeURIComponent(r.error));
+  const msg = `Bulk done: approved ${r.approved}, rejected ${r.rejected}, skipped ${r.skipped.length}`
+    + (r.skipped.length ? ` (${r.skipped.map(x => `#${x.id} ${x.reason}`).join('; ')})` : '')
+    + (r.approved ? '. Approved is not executed — execute from the queue when ready.' : '.');
+  res.redirect('/agents?ok=' + encodeURIComponent(msg));
 });
 router.post('/agents/actions/:id/approve', auth.ownerOnly, (req, res) => {
   const r = AG.approve(req.params.id, req.user.email);

@@ -1858,16 +1858,26 @@ ${batch.length ? `<form method="post" action="/factoring/submit-batch" style="ma
 }
 
 // ---------- AI agents (approvals queue + shift log) ----------
-function agentActionRow(a, isOwner) {
+function agentActionRow(a, isOwner, opts = {}) {
   const payload = a.payload_obj ? JSON.stringify(a.payload_obj, null, 1) : a.payload;
+  // Inside the bulk form the individual buttons use formaction (forms do
+  // not nest); outside it they keep their own forms. Either way they post
+  // to the same per-proposal routes.
   const btns = isOwner && a.status === 'proposed'
-    ? `<form method="post" action="/agents/actions/${a.id}/approve" style="display:inline"><button class="btn small">Approve</button></form>
-       <form method="post" action="/agents/actions/${a.id}/reject" style="display:inline"><button class="btn small danger">Reject</button></form>`
+    ? (opts.bulk
+      ? `<button class="btn small" formmethod="post" formaction="/agents/actions/${a.id}/approve">Approve</button>
+       <button class="btn small danger" formmethod="post" formaction="/agents/actions/${a.id}/reject">Reject</button>`
+      : `<form method="post" action="/agents/actions/${a.id}/approve" style="display:inline"><button class="btn small">Approve</button></form>
+       <form method="post" action="/agents/actions/${a.id}/reject" style="display:inline"><button class="btn small danger">Reject</button></form>`)
     : isOwner && a.status === 'approved'
       ? `<form method="post" action="/agents/actions/${a.id}/execute" style="display:inline"><button class="btn small">Execute</button></form>`
       : '';
+  const pick = opts.bulk && isOwner && a.status === 'proposed'
+    ? `<label style="display:flex;align-items:center;gap:6px;margin:0;font-size:14px">
+<input type="checkbox" name="ids" value="${a.id}" style="width:22px;height:22px;flex:none"> Select</label>`
+    : '';
   return `<div class="card" style="margin-bottom:10px">
-<div class="rowflex"><b>${esc(a.summary)}</b><div class="spacer"></div>
+<div class="rowflex">${pick}<b>${esc(a.summary)}</b><div class="spacer"></div>
 <span class="pill ${a.status === 'proposed' ? 'amber' : a.status === 'applied' ? 'green' : ''}">${esc(a.status)}</span></div>
 <p class="mut" style="margin:4px 0">${esc(a.agent)} · ${esc(a.kind)} · ${esc(String(a.created_at).slice(0, 16).replace('T', ' '))} UTC
 ${a.decided_by ? ` · decided by ${esc(a.decided_by)}` : ''}</p>
@@ -1882,8 +1892,30 @@ function agentsPage(user, d, q) {
   const agentCards = Object.entries(d.agentsMeta).map(([key, m]) =>
     `<div class="card"><b>${esc(m.label)}</b><p class="mut" style="margin:4px 0 8px">${esc(m.blurb)}</p>
 ${isOwner ? `<form method="post" action="/agents/run/${key}" style="margin:0"><button class="btn small ghost">Run scan</button></form>` : ''}</div>`).join('');
-  const pending = d.pending.map(a => agentActionRow(a, isOwner)).join('')
-    || '<p class="mut">Queue is clear — no proposals waiting.</p>';
+  const pendingRows = d.pending.map(a => agentActionRow(a, isOwner, { bulk: true })).join('');
+  // Approve all OR select (Tree, Dec 12 2026). Plain form posts — the
+  // server renders a confirmation page with the count before anything is
+  // decided, so this works with no JavaScript at all; the tiny script only
+  // adds select-all / clear convenience.
+  const pending = !d.pending.length
+    ? '<p class="mut">Queue is clear — no proposals waiting.</p>'
+    : isOwner ? `<form method="post" action="/agents/actions/bulk" id="bulkform">
+<div class="card" style="margin-bottom:10px"><div class="rowflex">
+<button class="btn small" name="action" value="approve_all">Approve all (${d.pending.length})</button>
+<button class="btn small ghost" name="action" value="approve_selected">Approve selected</button>
+<button class="btn small danger" name="action" value="reject_selected">Reject selected</button>
+</div><p class="mut" style="margin:6px 0 0">Or tick Select on the ones you want. You confirm the count
+on the next screen before anything is decided. Settlement drafts, factoring submits, outbound messages
+and WEST SAFETY posts are never approved in bulk — they stay here for individual review. Approving does
+not execute; execution is still its own step.</p>
+<p style="margin:6px 0 0"><button type="button" class="btn small ghost" id="selall">Select all</button>
+<button type="button" class="btn small ghost" id="selnone">Clear selection</button></p></div>
+${pendingRows}</form>
+<script>(function(){var f=document.getElementById('bulkform');if(!f)return;
+function set(v){f.querySelectorAll('input[name=ids]').forEach(function(c){c.checked=v;});}
+document.getElementById('selall').onclick=function(){set(true);};
+document.getElementById('selnone').onclick=function(){set(false);};})();</script>`
+    : pendingRows;
   const recent = d.recent.map(a => agentActionRow(a, isOwner)).join('')
     || '<p class="mut">Nothing decided yet.</p>';
   const kindRows = d.knownKinds.map(k => {
@@ -1897,7 +1929,10 @@ ${isOwner ? `<form method="post" action="/agents/run/${key}" style="margin:0"><b
   }).join('');
   return layout({ title: 'Agents', user, active: '/agents',
     body: `${flash(q)}<div class="rowflex"><h1 style="margin:0">AI agents — approvals queue</h1><div class="spacer"></div>
+${isOwner ? `<form method="post" action="/agents/run-scans" style="margin:0">
+<button class="btn" ${d.enabled ? '' : 'disabled style="opacity:.45"'}>Run scans</button></form>` : ''}
 <a class="btn ghost" href="/agents/log">Shift log</a></div>
+${isOwner && !d.enabled ? '<p class="mut">Agents are disabled — Run scans is off until you enable them below.</p>' : ''}
 <p class="mut">Agents propose, you approve. Nothing outbound, nothing money-moving, and no log is ever
 changed by an agent — every step lands in the <a href="/agents/log">shift log</a>.</p>
 <div class="grid">${agentCards}</div>
@@ -1916,6 +1951,33 @@ ${pending}
 submits, outbound messages and WEST SAFETY posts can never be auto-applied.</p>
 <h2>Recently decided</h2>
 ${recent}` });
+}
+
+// Server-rendered bulk confirmation: the count, every proposal that will
+// be decided, and every skip with its reason — before anything happens.
+// The hidden ids are the exact snapshot shown here, so a proposal filed
+// after this page rendered is never swept in.
+function agentsBulkConfirmPage(user, plan) {
+  const verb = plan.action === 'reject_selected' ? 'Reject' : 'Approve';
+  const n = plan.targets.length;
+  const rows = plan.targets.map(a => `<div class="card" style="margin-bottom:8px">
+<b>${esc(a.summary)}</b><p class="mut" style="margin:4px 0 0">#${a.id} · ${esc(a.agent)} · ${esc(a.kind)}</p></div>`).join('')
+    || '<p class="mut">Nothing eligible — everything selected is skipped below.</p>';
+  const skips = plan.skipped.length ? `<h2>Skipped (${plan.skipped.length})</h2>` +
+    plan.skipped.map(x => `<div class="card" style="margin-bottom:8px">
+<b>${esc(x.summary || ('Proposal #' + x.id))}</b>
+<p class="mut" style="margin:4px 0 0">#${x.id} · skipped: ${esc(x.reason)}</p></div>`).join('') : '';
+  return layout({ title: 'Confirm bulk decision', user, active: '/agents',
+    body: `<h1>${verb} ${n} proposal${n === 1 ? '' : 's'}?</h1>
+<p class="mut">${plan.action === 'approve_all' ? 'Approve all' : verb + ' selected'} — check the list.
+Nothing has been decided yet.${verb === 'Approve' ? ' Approving does not execute; execution stays its own step.' : ''}</p>
+${rows}${skips}
+<form method="post" action="/agents/actions/bulk" style="margin-top:14px">
+<input type="hidden" name="action" value="${esc(plan.action)}">
+<input type="hidden" name="confirmed" value="1">
+${plan.ids.map(id => `<input type="hidden" name="ids" value="${id}">`).join('')}
+<div class="rowflex">${n ? `<button class="btn ${verb === 'Reject' ? 'danger' : ''}">Yes — ${verb.toLowerCase()} ${n}</button>` : ''}
+<a class="btn ghost" href="/agents">Cancel — back to queue</a></div></form>` });
 }
 
 function agentsLogPage(user, rows, q) {
@@ -1947,5 +2009,5 @@ module.exports = {
   fleetPage, rateconPage, fuelPage, analyzerPage,
   performancePage, fuelDashboardPage, reportsPage, moneyPage,
   factoringPage, factoringDetailPage, factoringSubmitPage,
-  agentsPage, agentsLogPage,
+  agentsPage, agentsBulkConfirmPage, agentsLogPage,
 };

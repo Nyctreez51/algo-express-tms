@@ -81,7 +81,7 @@ function listLog({ agent = null, limit = 200 } = {}, tenantId = T()) {
 // owner sees the EXACT change before approving. If the kind is configured
 // auto-apply (never for hard-gated kinds), it is approved by 'auto-apply'
 // and executed immediately — the shift log shows both steps.
-function propose({ agent, kind, summary, payload, evidence }, tenantId = T()) {
+function propose({ agent, kind, summary, payload, evidence, suppressAutoApply = false }, tenantId = T()) {
   if (!AGENTS[agent]) return { ok: false, error: `unknown agent '${agent}'` };
   if (!kind || !summary) return { ok: false, error: 'kind and summary are required' };
   const r = db.db.prepare(`INSERT INTO agent_actions
@@ -91,7 +91,9 @@ function propose({ agent, kind, summary, payload, evidence }, tenantId = T()) {
       JSON.stringify(payload || {}), evidence ? JSON.stringify(evidence) : null);
   const action = getAction(r.lastInsertRowid, tenantId);
   logEvent(agent, 'proposed', summary, action.id, tenantId);
-  if (isAutoApply(kind)) {
+  // Scans pass suppressAutoApply: a scan only ever PROPOSES, even for a
+  // kind the owner configured for auto-apply on direct proposals.
+  if (!suppressAutoApply && isAutoApply(kind)) {
     approve(action.id, 'auto-apply (Tree config)', tenantId);
     const ex = execute(action.id, tenantId);
     return { ok: true, action: getAction(action.id, tenantId), autoApplied: ex.ok };
@@ -144,6 +146,82 @@ function reject(id, by, tenantId = T()) {
     decided_at = datetime('now') WHERE id = ? AND tenant_id = ?`).run(by || 'owner', id, tenantId);
   logEvent(a.agent, 'rejected', a.summary, id, tenantId);
   return { ok: true, action: getAction(id, tenantId) };
+}
+
+// ---- bulk decisions (Tree, Dec 12 2026): Approve all, or select ----
+// Bulk is a convenience over the SAME per-proposal gate, never around it:
+// every target still goes through approve()/reject() one at a time, so an
+// already-decided proposal is skipped (idempotent) and each decision gets
+// its own shift-log entry. One extra safeguard bulk adds: hard-gated kinds
+// (settlement drafts, factoring submits, outbound messages, WEST SAFETY
+// posts) are NEVER approved in bulk — they are skipped with the reason
+// shown and stay pending for individual review. Rejecting them in bulk is
+// safe and allowed. Approving still does not execute: execution remains
+// the separate, kill-switch-gated step it always was.
+const BULK_ACTIONS = ['approve_all', 'approve_selected', 'reject_selected'];
+
+function normalizeIds(ids) {
+  const arr = Array.isArray(ids) ? ids : (ids == null || ids === '' ? [] : [ids]);
+  return [...new Set(arr.map(Number).filter(n => Number.isInteger(n) && n > 0))];
+}
+
+// What a bulk action WOULD do, without doing it — drives the confirmation
+// page (count + every summary + every skip) and is re-run at decision time.
+// approve_all with no ids means every pending proposal; with ids it means
+// exactly that snapshot, so proposals filed after the confirmation page
+// rendered are never swept in unseen.
+function bulkPlan(action, ids = [], tenantId = T()) {
+  if (!BULK_ACTIONS.includes(action)) return { ok: false, error: 'Unknown bulk action.' };
+  let wanted = normalizeIds(ids);
+  if (action === 'approve_all' && !wanted.length) {
+    wanted = listActions({ status: 'proposed', limit: 500 }, tenantId)
+      .map(a => a.id).sort((x, y) => x - y);
+  }
+  if (!wanted.length) {
+    return { ok: false, error: action === 'approve_all'
+      ? 'No pending proposals to approve.' : 'Select at least one proposal first.' };
+  }
+  const targets = [], skipped = [];
+  for (const id of wanted) {
+    const a = getAction(id, tenantId);
+    if (!a) { skipped.push({ id, summary: null, reason: 'not found' }); continue; }
+    if (a.status !== 'proposed') {
+      skipped.push({ id, summary: a.summary, reason: `already ${a.status}` }); continue;
+    }
+    if (action !== 'reject_selected' && HARD_GATED_KINDS.includes(a.kind)) {
+      skipped.push({ id, summary: a.summary,
+        reason: `${a.kind} is approval-required forever — approve it individually, never in bulk` });
+      continue;
+    }
+    targets.push(a);
+  }
+  return { ok: true, action, ids: wanted, targets, skipped };
+}
+
+function bulkDecide(action, ids, by, tenantId = T()) {
+  const plan = bulkPlan(action, ids, tenantId);
+  if (!plan.ok) return plan;
+  const skipped = [...plan.skipped];
+  let approved = 0, rejected = 0;
+  const decided = [];
+  for (const a of plan.targets) {
+    // Same per-proposal gate as the individual buttons — re-checks status
+    // at decision time and shift-logs the decision itself.
+    const r = action === 'reject_selected'
+      ? reject(a.id, by, tenantId) : approve(a.id, by, tenantId);
+    if (r.ok) {
+      decided.push(a.id);
+      if (action === 'reject_selected') rejected++; else approved++;
+    } else {
+      skipped.push({ id: a.id, summary: a.summary, reason: r.error });
+    }
+  }
+  logEvent('owner', 'note',
+    `Bulk ${action} by ${by || 'owner'}: approved ${approved}, rejected ${rejected}, ` +
+    `skipped ${skipped.length}` +
+    (skipped.length ? ` (${skipped.map(x => `#${x.id} ${x.reason}`).join('; ')})` : '') + '.',
+    null, tenantId);
+  return { ok: true, action, approved, rejected, decided, skipped };
 }
 
 function markApplied(a, result, tenantId) {
@@ -253,24 +331,24 @@ function runFinanceScan(tenantId = T()) {
     `SELECT l.*, d.name AS driver_name FROM loads l
      LEFT JOIN drivers d ON d.id = l.driver_id
      WHERE l.tenant_id = ? AND l.status = 'delivered' ORDER BY l.id`).all(tenantId);
-  let proposed = 0;
+  let proposed = 0, alreadyPending = 0;
   for (const load of loads) {
     if (factoring.getInvoiceByLoad(load.id, tenantId)) continue;
     const docs = factoring.loadDocs(load.id, tenantId);
     const num = factoring.loadNumber(load);
     if (docs.pod) {
-      if (hasOpenAction('finance', 'invoice_draft', load.id, tenantId)) continue;
+      if (hasOpenAction('finance', 'invoice_draft', load.id, tenantId)) { alreadyPending++; continue; }
       const r = propose({
-        agent: 'finance', kind: 'invoice_draft',
+        suppressAutoApply: true, agent: 'finance', kind: 'invoice_draft',
         summary: `Draft factoring invoice for load ${num} (${load.broker || '—'}, $${(factoring.invoiceAmountCents(load) / 100).toFixed(2)})`,
         payload: { load_id: load.id },
         evidence: { load_id: load.id, load_number: num, pod_on_file: true },
       }, tenantId);
       if (r.ok) proposed++;
     } else {
-      if (hasOpenAction('finance', 'pod_flag', load.id, tenantId)) continue;
+      if (hasOpenAction('finance', 'pod_flag', load.id, tenantId)) { alreadyPending++; continue; }
       const r = propose({
-        agent: 'finance', kind: 'pod_flag',
+        suppressAutoApply: true, agent: 'finance', kind: 'pod_flag',
         summary: `Delivered load ${num} (${load.driver_name || 'no driver'}) has NO POD on file — flag it today`,
         payload: { load_id: load.id },
         evidence: { load_id: load.id, load_number: num, delivery_date: load.delivery_date },
@@ -278,21 +356,21 @@ function runFinanceScan(tenantId = T()) {
       if (r.ok) proposed++;
     }
   }
-  logEvent('finance', 'note', `Finance scan complete: ${proposed} proposal(s).`, null, tenantId);
-  return { proposed };
+  logEvent('finance', 'note', `Finance scan complete: ${proposed} new proposal(s), ${alreadyPending} already pending.`, null, tenantId);
+  return { proposed, alreadyPending };
 }
 
 function runSafetyScan(tenantId = T()) {
   logEvent('safety', 'run_started', 'Safety scan: TMS-internal audit exposure (Motive ELD checks are a stub — no Motive API in the TMS).', null, tenantId);
-  let proposed = 0;
+  let proposed = 0, alreadyPending = 0;
   const noDeliveryDate = db.db.prepare(
     `SELECT * FROM loads WHERE tenant_id = ? AND status = 'delivered'
      AND (delivery_date IS NULL OR delivery_date = '') ORDER BY id`).all(tenantId);
   for (const load of noDeliveryDate) {
-    if (hasOpenAction('safety', 'safety_task', load.id, tenantId)) continue;
+    if (hasOpenAction('safety', 'safety_task', load.id, tenantId)) { alreadyPending++; continue; }
     const num = factoring.loadNumber(load);
     const r = propose({
-      agent: 'safety', kind: 'safety_task',
+      suppressAutoApply: true, agent: 'safety', kind: 'safety_task',
       summary: `Load ${num} is delivered with NO delivery date — settlement week and audit records need it set`,
       payload: { load_id: load.id, task: 'set_delivery_date' },
       evidence: { load_id: load.id, load_number: num },
@@ -301,24 +379,59 @@ function runSafetyScan(tenantId = T()) {
   }
   const held = factoring.listInvoices(tenantId, 'held');
   for (const inv of held) {
-    if (hasOpenAction('safety', 'safety_task', inv.load_id, tenantId)) continue;
+    if (hasOpenAction('safety', 'safety_task', inv.load_id, tenantId)) { alreadyPending++; continue; }
     const r = propose({
-      agent: 'safety', kind: 'safety_task',
+      suppressAutoApply: true, agent: 'safety', kind: 'safety_task',
       summary: `Factoring invoice ${inv.invoice_number} is HELD by RTS: ${inv.hold_reason || 'no reason recorded'} — paperwork exposure to clear`,
       payload: { load_id: inv.load_id, task: 'clear_held_invoice', invoice_id: inv.id },
       evidence: { invoice_id: inv.id, load_number: inv.invoice_number },
     }, tenantId);
     if (r.ok) proposed++;
   }
-  logEvent('safety', 'note', `Safety scan complete: ${proposed} proposal(s). ELD log review remains manual in Motive (stub).`, null, tenantId);
-  return { proposed };
+  logEvent('safety', 'note', `Safety scan complete: ${proposed} new proposal(s), ${alreadyPending} already pending. ELD log review remains manual in Motive (stub).`, null, tenantId);
+  return { proposed, alreadyPending };
 }
 
 function runScan(agent, tenantId = T()) {
+  if (!agentsEnabled(tenantId)) {
+    return { proposed: 0, alreadyPending: 0,
+      error: 'Agents are disabled (kill switch) — scans did not run.' };
+  }
   if (agent === 'finance') return runFinanceScan(tenantId);
   if (agent === 'safety') return runSafetyScan(tenantId);
   logEvent(agent, 'note', `Scan for agent '${agent}' is a Phase 1 stub — framework only, no proposals generated.`, null, tenantId);
-  return { proposed: 0, stub: true };
+  return { proposed: 0, alreadyPending: 0, stub: true };
+}
+
+// The approvals-queue "Run scans" button (Tree, Dec 12 2026): the existing
+// Finance + Safety scans, nothing new invented. Owner-only at the route,
+// refused outright while the kill switch is off, deduped by the scans' own
+// open-action checks, and propose-only — a scan never approves or applies
+// anything. One scan failing does not hide the other: errors are reported.
+function runAllScans(by, tenantId = T()) {
+  if (!agentsEnabled(tenantId)) {
+    return { ok: false, error: 'Agents are disabled (kill switch) — scans did not run.' };
+  }
+  const results = {}, errors = [];
+  for (const agent of ['finance', 'safety']) {
+    try { results[agent] = runScan(agent, tenantId); }
+    catch (e) {
+      results[agent] = { proposed: 0, alreadyPending: 0, error: e.message };
+      errors.push(`${AGENTS[agent].label}: ${e.message}`);
+      logEvent(agent, 'error', `Scan failed: ${e.message}`, null, tenantId);
+    }
+    if (results[agent].error && !errors.some(x => x.startsWith(AGENTS[agent].label))) {
+      errors.push(`${AGENTS[agent].label}: ${results[agent].error}`);
+    }
+  }
+  const proposed = results.finance.proposed + results.safety.proposed;
+  const alreadyPending = (results.finance.alreadyPending || 0) + (results.safety.alreadyPending || 0);
+  logEvent('owner', 'note',
+    `Run scans by ${by || 'owner'}: Finance ${results.finance.proposed} new / ${results.finance.alreadyPending || 0} already pending, ` +
+    `Safety ${results.safety.proposed} new / ${results.safety.alreadyPending || 0} already pending` +
+    (errors.length ? `; errors: ${errors.join('; ')}` : '') +
+    '. Scans only propose — nothing approved or applied.', null, tenantId);
+  return { ok: true, results, proposed, alreadyPending, errors };
 }
 
 module.exports = {
@@ -326,5 +439,6 @@ module.exports = {
   agentsEnabled, setAgentsEnabled, autoApplyKinds, setAutoApply, isAutoApply,
   logEvent, listLog, propose, getAction, listActions, counts,
   approve, reject, execute, executeApproved,
-  runFinanceScan, runSafetyScan, runScan,
+  BULK_ACTIONS, bulkPlan, bulkDecide,
+  runFinanceScan, runSafetyScan, runScan, runAllScans,
 };
