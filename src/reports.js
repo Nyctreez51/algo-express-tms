@@ -18,12 +18,22 @@ function profitAndLoss(q) {
   const { from, to } = perf.resolveRange(q);
   const p = perf.performanceReport(q);
   const catRows = expensesByCategory({ from, to });
+  // Historical aggregates (e.g. Eddie Miles Feb-July 2026) count in gross
+  // revenue only when this range fully covers their period. Their period
+  // costs are incomplete, so driver pay, nets, load counts and per-mile
+  // figures stay on delivered loads alone; computed historical pay is a
+  // memo line on the record, never a settlement or a net input.
+  const historical = db.historicalRevenueForRange(from, to, {}, T());
   return {
     from, to,
     loads: p.tot.loads,
     linehaul: p.tot.linehaul,
     fsc: p.tot.fsc,
-    gross: p.tot.gross,
+    loadGross: p.tot.gross,
+    historicalRevenue: historical.revenue,
+    historicalComputedPay: historical.computedPay,
+    historicalRows: historical.rows,
+    gross: p.tot.gross + historical.revenue,
     driverPay: p.tot.pay,
     expenses: p.tot.expenses,
     netAfterPay: p.tot.netAfterPay,
@@ -74,7 +84,10 @@ function driverPaySummary(q) {
 }
 
 function reportsData(q) {
-  return { pl: profitAndLoss(q), paySummary: driverPaySummary(q) };
+  return {
+    pl: profitAndLoss(q), paySummary: driverPaySummary(q),
+    historical: db.listHistoricalRevenue(T()),
+  };
 }
 
 module.exports = { profitAndLoss, expensesByCategory, driverPaySummary, reportsData };

@@ -38,18 +38,28 @@ function moneyData(q) {
      WHERE tenant_id = ? AND date >= ? AND date <= ?${truckSql}`
   ).get(T(), from, to).total;
 
-  const revenue = lr.gross || 0;
-  const net = revenue - expTotal;
+  // Historical aggregates count in Total Revenue only when the range
+  // fully covers their period (and the truck filter matches). Net,
+  // margin and every per-mile figure stay on delivered loads: the
+  // aggregate has no miles and its period costs are incomplete, so
+  // putting it in profit or per-mile math would invent margin.
+  const historical = db.historicalRevenueForRange(from, to, { truckId }, T());
+  const loadRevenue = lr.gross || 0;
+  const revenue = loadRevenue + historical.revenue;
+  const net = loadRevenue - expTotal;
   const miles = lr.miles || 0;
   const summary = {
     loads: lr.loads || 0,
+    loadRevenue,
+    historicalRevenue: historical.revenue,
+    historicalRows: historical.rows,
     revenue,
     expenses: expTotal,
     net,
-    marginPct: revenue > 0 ? (net / revenue) * 100 : 0,
+    marginPct: loadRevenue > 0 ? (net / loadRevenue) * 100 : 0,
     miles,
     loadsWithMiles: lr.loads_with_miles || 0,
-    revenuePerMile: miles > 0 ? revenue / miles / 100 : 0,
+    revenuePerMile: miles > 0 ? loadRevenue / miles / 100 : 0,
     costPerMile: miles > 0 ? expTotal / miles / 100 : 0,
     profitPerMile: miles > 0 ? net / miles / 100 : 0,
   };

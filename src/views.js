@@ -246,6 +246,23 @@ ${tab(`/dashboard/weekly?month=${esc(monthYm)}`, 'Weekly', 'weekly')}
 </div>`;
 }
 
+
+// Historical revenue aggregates: documented gross from before load-level
+// records. Shown as their own records, never as loads.
+function historicalRevenueSection(rows) {
+  if (!rows || !rows.length) return '';
+  const body = rows.map(r => `<tr><td>${esc(r.driver_name)}</td><td>${esc(r.period_label)}</td>
+<td>${esc(r.truck_unit || '—')}</td><td>${esc(r.carrier || '—')}</td>
+<td class="num">${fmtMoney(r.amount_cents)}</td>
+<td class="num">${r.pay_pct != null ? esc(r.pay_pct) + '%' : '—'}</td>
+<td class="num">${r.computed_pay_cents != null ? fmtMoney(r.computed_pay_cents) : '—'}</td></tr>`).join('');
+  return `<h2>Historical revenue</h2>
+<div class="tblwrap"><table><tr><th>Driver</th><th>Period</th><th>Truck</th><th>Leased to</th><th class="num">Gross</th><th class="num">Pay rate</th><th class="num">Computed driver pay</th></tr>
+${body}
+</table></div>
+<p class="mut">Historical aggregate, not load-level records. Computed driver pay is the pay rate applied to the aggregate — not a settlement. Counted in revenue totals only when the selected range fully covers the period; excluded from settlements, factoring, dispatch, load counts, per-mile figures, and profit nets, because no miles or complete period costs are on file.</p>`;
+}
+
 // ---------- dashboard ----------
 function dashboardPage(user, d) {
   const monthOpts = (d.months || recentMonths(12)).map(m =>
@@ -260,10 +277,11 @@ ${statCard('Today', fmtMoney(d.today.revenue), `${d.today.loads} loads`)}
 ${statCard('This week (Fri–Thu)', fmtMoney(d.week.revenue), `${d.week.loads} loads`)}
 ${statCard(monthLabel(d.monthYm), fmtMoney(d.month.revenue),
   `${d.month.loads} loads · ${fmtNum(d.month.miles)} mi · ${fmtMoney(d.monthExpenses)} expenses`)}
-${statCard('Year to date', fmtMoney(d.ytd.revenue), `${d.ytd.loads} loads · ${fmtNum(d.ytd.miles)} mi`)}
+${statCard('Year to date', fmtMoney(d.ytd.revenue), `${d.ytd.loads} loads · ${fmtNum(d.ytd.miles)} mi${d.ytd.historicalRevenue ? ' · incl. ' + fmtMoney(d.ytd.historicalRevenue) + ' historical' : ''}`)}
 </div>
 
-<h2>Per-truck profit · YTD</h2>
+${historicalRevenueSection(d.historical)}
+<h2>Per-truck profit · YTD (load records)</h2>
 <div class="tblwrap"><table><tr><th>Truck</th><th class="num">Revenue</th><th class="num">Expenses</th><th class="num">Profit</th></tr>
 ${d.trucks.map(t => `<tr><td>${esc(t.label)}</td><td class="num">${fmtMoney(t.revenue)}</td>
 <td class="num">${fmtMoney(t.expenses)}</td><td class="num">${fmtMoney(t.revenue - t.expenses)}</td></tr>`).join('') || '<tr><td colspan="4" class="mut">No data yet.</td></tr>'}
@@ -1578,12 +1596,15 @@ function reportsPage(user, d, q, presets) {
 <div class="tblwrap"><table>
 <tr><td>Linehaul revenue</td><td class="num">${fmtMoney(pl.linehaul)}</td></tr>
 <tr><td>Fuel surcharge revenue</td><td class="num">${fmtMoney(pl.fsc)}</td></tr>
-<tr><td><strong>Gross revenue</strong> (${pl.loads} delivered loads)</td><td class="num"><strong>${fmtMoney(pl.gross)}</strong></td></tr>
-<tr><td>Driver pay</td><td class="num">− ${fmtMoney(pl.driverPay)}</td></tr>
-<tr><td><strong>Net after driver pay</strong></td><td class="num"><strong>${fmtMoney(pl.netAfterPay)}</strong></td></tr>
+<tr><td>Delivered-load gross (${pl.loads} delivered loads)</td><td class="num">${fmtMoney(pl.loadGross != null ? pl.loadGross : pl.gross)}</td></tr>
+${pl.historicalRevenue ? `<tr><td>Historical aggregate revenue</td><td class="num">${fmtMoney(pl.historicalRevenue)}</td></tr>` : ''}
+<tr><td><strong>Gross revenue</strong></td><td class="num"><strong>${fmtMoney(pl.gross)}</strong></td></tr>
+<tr><td>Driver pay (delivered loads)</td><td class="num">− ${fmtMoney(pl.driverPay)}</td></tr>
+<tr><td><strong>Net after driver pay (delivered loads)</strong></td><td class="num"><strong>${fmtMoney(pl.netAfterPay)}</strong></td></tr>
 <tr><td>Operating expenses (all categories)</td><td class="num">− ${fmtMoney(pl.expenses)}</td></tr>
-<tr><td><strong>Operating net</strong></td><td class="num"><strong>${fmtMoney(pl.netAfterAll)}</strong></td></tr>
+<tr><td><strong>Operating net (delivered loads)</strong></td><td class="num"><strong>${fmtMoney(pl.netAfterAll)}</strong></td></tr>
 </table></div>
+${historicalRevenueSection(d.historical)}
 <h2>Expenses by category</h2>
 <div class="tblwrap"><table><tr><th>Category</th><th class="num">Entries</th><th class="num">Total</th><th class="num">% of spend</th></tr>
 ${catRows}
@@ -1643,9 +1664,11 @@ function moneyPage(user, d, q, trucks, presets) {
         : `Per-mile figures use ${fmtNum(s.miles)} mi from all ${s.loads} delivered loads in range.`);
     content = `<div class="card"><h2 style="margin-top:0">Your business totals</h2>
 <div class="tblwrap"><table>
+${s.historicalRevenue ? `<tr><td>Delivered-load revenue</td><td class="num">${fmtMoney(s.loadRevenue)}</td></tr>
+<tr><td>Historical aggregate revenue</td><td class="num">${fmtMoney(s.historicalRevenue)}</td></tr>` : ''}
 <tr><td>Total Revenue</td><td class="num">${fmtMoney(s.revenue)}</td></tr>
 <tr><td>Total Expenses</td><td class="num">− ${fmtMoney(s.expenses)}</td></tr>
-<tr><td><strong>Net Profit</strong></td><td class="num"><strong>${fmtMoney(s.net)}</strong></td></tr>
+<tr><td><strong>Net Profit (delivered loads)</strong></td><td class="num"><strong>${fmtMoney(s.net)}</strong></td></tr>
 </table></div>
 <div class="grid" style="margin-top:14px">
 ${statCard('Profit Margin', s.revenue > 0 ? s.marginPct.toFixed(1) + '%' : '—', 'net ÷ revenue')}
@@ -1654,7 +1677,7 @@ ${statCard('Cost per Mile', s.miles > 0 ? '$' + s.costPerMile.toFixed(2) : '—'
 ${statCard('Profit per Mile', s.miles > 0 ? '$' + s.profitPerMile.toFixed(2) : '—', 'net ÷ miles')}
 </div>
 <p class="mut" style="margin:12px 0 0">${footnote}</p></div>
-<p class="mut">Revenue is gross (linehaul + fuel surcharge) on delivered loads; expenses are recorded expense rows. Driver pay lives in <a href="/reports">Reports</a> and <a href="/settlements">Settlements</a>.</p>`;
+<p class="mut">Revenue is gross (linehaul + fuel surcharge) on delivered loads, plus any historical aggregate the range fully covers; net, margin, and per-mile figures stay on delivered loads. Expenses are recorded expense rows. Driver pay lives in <a href="/reports">Reports</a> and <a href="/settlements">Settlements</a>.</p>`;
   } else if (tab === 'expenses') {
     const rows = d.expenseRows.map(e =>
       `<tr><td>${esc(fmtDate(e.date))}</td><td>${esc(e.truck_label || '—')}</td>`

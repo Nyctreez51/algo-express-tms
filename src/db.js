@@ -349,6 +349,37 @@ CREATE TABLE IF NOT EXISTS agent_shift_log (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_agent_log ON agent_shift_log(tenant_id, created_at);
+
+-- Historical revenue aggregates (Tree, Dec 12 2026): documented gross for a
+-- period that predates load-level TMS records. Deliberately NOT a load, so
+-- it can never enter settlements, factoring, dispatch, load counts, miles,
+-- per-mile math, or profit nets (its period costs are incomplete). Revenue
+-- totals include a record only when the selected range fully covers its
+-- period -- an aggregate is never allocated across weeks or months.
+-- period_start/period_end are reporting boundaries; period_label is what
+-- the source actually states when exact days are unknown.
+CREATE TABLE IF NOT EXISTS historical_revenue (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id             TEXT NOT NULL,
+  external_key          TEXT NOT NULL,
+  driver_name           TEXT NOT NULL,
+  truck_id              INTEGER REFERENCES trucks(id) ON DELETE SET NULL,
+  truck_unit            TEXT,
+  carrier               TEXT,
+  period_label          TEXT NOT NULL,
+  period_start          TEXT NOT NULL,
+  period_end            TEXT NOT NULL,
+  amount_cents          INTEGER NOT NULL,
+  pay_pct               REAL,
+  computed_pay_cents    INTEGER,
+  source                TEXT,
+  notes                 TEXT,
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (tenant_id, external_key)
+);
+CREATE INDEX IF NOT EXISTS idx_historical_revenue_period
+  ON historical_revenue(tenant_id, period_start, period_end);
 `;
 
 db.exec(SCHEMA);
@@ -518,6 +549,69 @@ function migrate() {
   // has none yet. Idempotent — a driver with profiles is never re-seeded,
   // so owner edits in the data are safe.
   seedPayProfiles(TENANT);
+  seedHistoricalRevenue(TENANT);
+}
+
+// Eddie Miles, February-July 2026 (Tree, Dec 12 2026; aggregate also in the
+// Oct 18 2026 reconciliation handoff): ALGO's first driver, truck AL2021
+// leased to HILCO Liquid Transportation, 35% payroll. Computed pay is
+// 35% of the aggregate, rounded half up in cents
+// (13,756,170c x 35% = 4,814,659.5c -> 4,814,660c) -- a computed figure,
+// NOT a settlement. No driver row is created: Eddie is historical, and a
+// drivers row would surface him in dispatch/settlement screens. No escrow,
+// FSC split, miles, or load dates are guessed. Exact start/end days were
+// not stated (Oct 18 records note July 10 from Tree vs July 31 in an older
+// backup), so the label stays February-July and the dates are only the
+// reporting boundaries. Upsert on external_key: every boot is idempotent,
+// and the truck link attaches whenever unit AL2021 exists.
+function seedHistoricalRevenue(tenantId = TENANT) {
+  if (tenantId !== TENANT) return;
+  const amount = 13756170;
+  const truck = findTruckByUnit('AL2021', tenantId);
+  db.prepare(`INSERT INTO historical_revenue
+      (tenant_id, external_key, driver_name, truck_id, truck_unit, carrier,
+       period_label, period_start, period_end, amount_cents, pay_pct,
+       computed_pay_cents, source, notes)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT (tenant_id, external_key) DO UPDATE SET
+      driver_name=excluded.driver_name,
+      truck_id=COALESCE(excluded.truck_id, historical_revenue.truck_id),
+      truck_unit=excluded.truck_unit, carrier=excluded.carrier,
+      period_label=excluded.period_label, period_start=excluded.period_start,
+      period_end=excluded.period_end, amount_cents=excluded.amount_cents,
+      pay_pct=excluded.pay_pct, computed_pay_cents=excluded.computed_pay_cents,
+      source=excluded.source, notes=excluded.notes,
+      updated_at=datetime('now')`)
+    .run(tenantId, 'eddie-miles-2026-02-07-hilco-al2021', 'Eddie Miles',
+      truck ? truck.id : null, 'AL2021', 'HILCO Liquid Transportation',
+      'February-July 2026', '2026-02-01', '2026-07-31', amount, 35,
+      Math.round(amount * 35 / 100),
+      'Tree, Dec 12 2026; Oct 18 2026 reconciliation handoff',
+      'Historical aggregate, not load-level records. AL2021 leased to HILCO Liquid Transportation. Computed driver pay at 35% of the aggregate; not a settlement. Exact start/end days not stated; no escrow, FSC split, miles, or period costs on file, so excluded from settlements, factoring, dispatch, load counts, per-mile figures, and profit nets.');
+}
+
+function listHistoricalRevenue(tenantId = TENANT) {
+  return db.prepare(`SELECT * FROM historical_revenue
+    WHERE tenant_id = ? ORDER BY period_start, id`).all(tenantId);
+}
+
+// Records a range may count: only aggregates the range FULLY covers.
+// A partial overlap counts nothing, because allocating an aggregate
+// across weeks/months would invent dates. truckId narrows to that unit
+// (by link, or by unit spelling when the link has not attached yet).
+function historicalRevenueForRange(from, to, { truckId = null } = {}, tenantId = TENANT) {
+  let rows = listHistoricalRevenue(tenantId)
+    .filter(r => r.period_start >= from && r.period_end <= to);
+  if (truckId) {
+    const truck = getTruck(truckId, tenantId);
+    rows = rows.filter(r => r.truck_id === truckId
+      || (truck && truck.unit_number && r.truck_unit === truck.unit_number));
+  }
+  return {
+    rows,
+    revenue: rows.reduce((n, r) => n + r.amount_cents, 0),
+    computedPay: rows.reduce((n, r) => n + (r.computed_pay_cents || 0), 0),
+  };
 }
 
 // Keep the drivers-row pay fields as a cache of the driver's CURRENT
@@ -1325,6 +1419,7 @@ module.exports = {
   listExpenses, getExpense, saveExpense, upsertExpense, deleteExpense,
   createEscrowEntry, listEscrowEntries, escrowBalance, escrowWithheld,
   seedPayProfiles, syncDriverPayCache,
+  seedHistoricalRevenue, listHistoricalRevenue, historicalRevenueForRange,
   listDocumentsByLoad, getDocument, createDocument, deleteDocument,
   createApiKey, findTenantByApiKey, listApiKeys, deleteApiKey,
   activeTrip, startTrip, endTrip, addPosition, attachTripLoad, tripMiles, fleetSnapshot,

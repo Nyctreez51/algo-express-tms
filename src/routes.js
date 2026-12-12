@@ -580,6 +580,15 @@ router.get('/api/v1/loads', apiAuth, (req, res) => {
   res.json({ ok: true, from, to, loads });
 });
 
+// Historical revenue aggregates, read-only: documented gross that
+// predates load-level records (Eddie Miles Feb-July 2026). Not loads --
+// nothing here feeds settlements, factoring, or dispatch.
+router.get('/api/v1/historical-revenue', apiAuth, (req, res) => {
+  const rows = db.listHistoricalRevenue(req.tenantId)
+    .map(({ tenant_id, ...r }) => r);
+  res.json({ ok: true, historical_revenue: rows });
+});
+
 // ---------- everything below needs a login ----------
 router.use(auth.requireAuth, auth.scopeGuard);
 
@@ -601,6 +610,14 @@ function dashboardData(monthYm) {
   const [w0, w1] = D.weekRange(ws);
   const y0 = D.yearStart(today);
   const ytd = revenueBetween(y0, today);
+  // Historical aggregates (Eddie Miles Feb-July 2026) belong in YTD
+  // revenue, never in today/week/month cards, load counts, miles, or the
+  // per-truck/per-driver load tables below. revenueBetween stays loads
+  // only, so weekly/monthly sums and driver pages are untouched.
+  const historicalYtd = db.historicalRevenueForRange(y0, today, {}, T());
+  ytd.loadRevenue = ytd.revenue;
+  ytd.historicalRevenue = historicalYtd.revenue;
+  ytd.revenue += historicalYtd.revenue;
   const months = D.recentMonths(12);
   if (!monthYm || !/^\d{4}-\d{2}$/.test(monthYm)) monthYm = months[0];
   const [m0, m1] = D.monthRange(monthYm);
@@ -657,7 +674,7 @@ function dashboardData(monthYm) {
     today: revenueBetween(today, today),
     week: revenueBetween(w0, w1),
     month, monthYm, months, monthExpenses,
-    ytd, trucks, drivers, expCats, expTrucks,
+    ytd, historical: historicalYtd.rows, trucks, drivers, expCats, expTrucks,
   };
 }
 
