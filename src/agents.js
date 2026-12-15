@@ -279,7 +279,9 @@ function execute(id, tenantId = T()) {
           broker_contact_name: l.broker_contact_name, broker_contact_email: l.broker_contact_email,
           broker_contact_phone: l.broker_contact_phone,
           driver_id: l.driver_id || null, truck_id: l.truck_id || null,
-          status: l.status || 'delivered', notes: l.notes || null,
+          status: l.status || 'delivered',
+          // Omitted notes = preserve stored notes; explicit null/'' clears.
+          notes: l.notes !== undefined ? (l.notes || null) : undefined,
           delivery_date: l.delivery_date,
         }, tenantId);
         return markApplied(a, `Load ${l.external_id} ${r.updated ? 'updated' : 'entered'} (TMS id ${r.id}).`, tenantId);

@@ -225,7 +225,9 @@ router.post('/api/v1/loads/upsert', apiAuth, express.json(), (req, res) => {
     driver_id: resolveDriverId(req.tenantId, b.driver ?? b.driver_id),
     truck_id: resolveTruckId(req.tenantId, b.truck ?? b.truck_id),
     status: b.status || 'delivered',
-    notes: b.notes || null,
+    // Notes omitted = preserve what's stored (GET /api/v1/loads does not
+    // return notes); explicit null/'' in the payload still clears them.
+    notes: b.notes !== undefined ? (b.notes || null) : undefined,
     // Settlement fields (Nov 22 2026): undefined = preserve what's stored.
     delivery_date: b.delivery_date !== undefined ? (b.delivery_date || null) : undefined,
     pay_override_cents: b.pay_override !== undefined && b.pay_override !== null
@@ -1701,6 +1703,11 @@ router.post('/ratecon', auth.requireRoles('owner', 'editor'),
     fscC = split.fsc_cents;
     linehaulC = split.linehaul_cents;
   }
+  // This form has no notes field: on an existing load, omit notes so the
+  // stored dispatch/factoring markers survive (delivery_date is stored
+  // in its own column either way). Only a brand-new load gets the
+  // generated 'Deliver <date>' note, as before.
+  const existingLoad = db.findLoadByExternalId('load-' + loadNumber, T());
   const r = db.upsertLoad({
     external_id: 'load-' + loadNumber,
     date: b.date || D.todayStr(),
@@ -1710,7 +1717,8 @@ router.post('/ratecon', auth.requireRoles('owner', 'editor'),
     broker: b.broker || null,
     driver_id: driverId,
     status: b.status || 'booked',
-    notes: b.delivery_date ? ('Deliver ' + b.delivery_date) : null,
+    notes: existingLoad ? undefined
+      : (b.delivery_date ? ('Deliver ' + b.delivery_date) : null),
     delivery_date: b.delivery_date || null,
   }, T());
   if (req.file) {

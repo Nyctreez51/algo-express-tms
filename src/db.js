@@ -1014,12 +1014,19 @@ function saveLoad(l, tenantId = TENANT) {
   // Detention/accessorial (factoring capture): same preserve-on-undefined
   // rule — a caller that doesn't pass them must never zero a billed charge.
   let detC = l.detention_cents, accC = l.accessorial_cents, accN = l.accessorial_notes;
+  // Notes: same rule (Dec 15 2026). GET /api/v1/loads omits notes, so an
+  // upsert reconstructed from it (e.g. a deadhead-only backfill) must not
+  // wipe the dispatch/factoring markers stored there. Undefined = preserve
+  // on update; an explicit null or '' still clears, as the web edit form
+  // (which always submits its notes textarea) expects.
+  let notes = l.notes;
   if (l.id && (bcName === undefined || bcEmail === undefined || bcPhone === undefined
     || deliveryDate === undefined || payOverride === undefined || settlementId === undefined
-    || detC === undefined || accC === undefined || accN === undefined)) {
+    || detC === undefined || accC === undefined || accN === undefined
+    || notes === undefined)) {
     const ex = db.prepare(`SELECT broker_contact_name, broker_contact_email, broker_contact_phone,
         delivery_date, pay_override_cents, settlement_id,
-        detention_cents, accessorial_cents, accessorial_notes
+        detention_cents, accessorial_cents, accessorial_notes, notes
         FROM loads WHERE id = ? AND tenant_id = ?`)
       .get(l.id, tenantId);
     if (ex) {
@@ -1032,6 +1039,7 @@ function saveLoad(l, tenantId = TENANT) {
       if (detC === undefined) detC = ex.detention_cents;
       if (accC === undefined) accC = ex.accessorial_cents;
       if (accN === undefined) accN = ex.accessorial_notes;
+      if (notes === undefined) notes = ex.notes;
     }
   }
   let id;
@@ -1045,7 +1053,7 @@ function saveLoad(l, tenantId = TENANT) {
       .run(l.date, l.origin || null, l.destination || null, l.loaded_miles || 0,
         l.empty_miles || 0, l.linehaul_cents || 0, l.fsc_cents || 0, l.broker || null,
         bcName || null, bcEmail || null, bcPhone || null,
-        l.driver_id || null, l.truck_id || null, l.status || 'delivered', l.notes || null,
+        l.driver_id || null, l.truck_id || null, l.status || 'delivered', notes || null,
         deliveryDate || null, payOverride != null ? payOverride : null,
         settlementId != null ? settlementId : null,
         detC != null ? detC : null, accC != null ? accC : null, accN || null,
@@ -1063,7 +1071,7 @@ function saveLoad(l, tenantId = TENANT) {
         l.loaded_miles || 0, l.empty_miles || 0, l.linehaul_cents || 0, l.fsc_cents || 0,
         l.broker || null, bcName || null, bcEmail || null, bcPhone || null,
         l.driver_id || null, l.truck_id || null,
-        l.status || 'delivered', l.notes || null,
+        l.status || 'delivered', notes || null,
         deliveryDate || null, payOverride != null ? payOverride : null,
         settlementId != null ? settlementId : null,
         detC != null ? detC : null, accC != null ? accC : null, accN || null);
